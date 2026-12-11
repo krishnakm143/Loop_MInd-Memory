@@ -10,17 +10,41 @@ logger = structlog.get_logger()
 
 # PII detection patterns
 EMAIL_PATTERN = re.compile(
-    r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
+    r'\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b'
 )
+# Digit-boundary lookarounds stop a phone match from eating part of a longer
+# number (which used to leak the remaining digits, e.g. of an Amex card).
 PHONE_PATTERN = re.compile(
-    r'(\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}'
+    r'(?<![\d\w])(\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}(?!\d)'
 )
 SSN_PATTERN = re.compile(
     r'\b\d{3}-\d{2}-\d{4}\b|\b\d{3}\s\d{2}\s\d{4}\b'
 )
+# 13-19 digits with optional space/dash separators (Visa/MC 16, Amex 15, ...).
+# Candidates are confirmed with a Luhn check in Preprocessor.redact_pii.
 CREDIT_CARD_PATTERN = re.compile(
-    r'\b(?:\d{4}[-\s]?){3}\d{4}\b'
+    r'(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)'
 )
+# Invisible characters that can be used to split PII and dodge the patterns:
+# zero-width space/joiners, bidi controls, word joiner, soft hyphen, BOM, ...
+INVISIBLE_CHARS_PATTERN = re.compile(
+    r'[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u206a-\u206f\ufeff]'
+)
+
+
+def luhn_valid(number: str) -> bool:
+    """Luhn checksum for card numbers (digits only)."""
+    digits = [int(d) for d in number if d.isdigit()]
+    if not 13 <= len(digits) <= 19:
+        return False
+    total = 0
+    for i, digit in enumerate(reversed(digits)):
+        if i % 2 == 1:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+    return total % 10 == 0
 IP_ADDRESS_PATTERN = re.compile(
     r'\b(?:\d{1,3}\.){3}\d{1,3}\b'
 )
@@ -34,11 +58,13 @@ class Preprocessor:
 
     def __init__(self):
         """Initialize preprocessor."""
+        # Order matters: most specific first, so e.g. card numbers are not
+        # partially consumed by the phone pattern.
         self.pii_patterns = {
             "email": EMAIL_PATTERN,
-            "phone": PHONE_PATTERN,
-            "ssn": SSN_PATTERN,
             "credit_card": CREDIT_CARD_PATTERN,
+            "ssn": SSN_PATTERN,
+            "phone": PHONE_PATTERN,
             "ip_address": IP_ADDRESS_PATTERN,
             "url": URL_PATTERN,
         }
@@ -58,8 +84,8 @@ class Preprocessor:
         # Unicode normalization (NFKC: compatibility decomposition + composition)
         text = unicodedata.normalize("NFKC", text)
         
-        # Remove zero-width characters
-        text = re.sub(r'[\u200b-\u200f\u202a-\u202e\ufeff]', '', text)
+        # Remove zero-width / invisible formatting characters
+        text = INVISIBLE_CHARS_PATTERN.sub('', text)
         
         # Normalize whitespace (multiple spaces/tabs/newlines to single space)
         text = re.sub(r'\s+', ' ', text)
@@ -110,23 +136,30 @@ class Preprocessor:
         was_redacted = False
         
         for pii_type, pattern in self.pii_patterns.items():
-            matches = pattern.findall(redacted_text)
-            if matches:
-                count = len(matches)
-                pii_counts[pii_type] = count
+            placeholder = f"[{pii_type.upper()}_REDACTED]"
+            counts: Dict[str, int] = {}
+
+            def _replace(
+                match: re.Match,
+                _placeholder: str = placeholder,
+                _type: str = pii_type,
+                counts: Dict[str, int] = counts,
+            ) -> str:
+                if _type == "credit_card" and not luhn_valid(match.group(0)):
+                    # 13-19 digit number that is not a card (account no., IBAN part,
+                    # ...): still redact rather than leak it.
+                    counts["long_number"] = counts.get("long_number", 0) + 1
+                    return "[LONG_NUMBER_REDACTED]"
+                counts[_type] = counts.get(_type, 0) + 1
+                return _placeholder
+
+            redacted_text = pattern.sub(_replace, redacted_text)
+            for found_type, count in counts.items():
+                pii_counts[found_type] = pii_counts.get(found_type, 0) + count
                 was_redacted = True
-                
-                # Replace with placeholder
-                placeholder = f"[{pii_type.upper()}_REDACTED]"
-                redacted_text = pattern.sub(placeholder, redacted_text)
-                
-                logger.debug(
-                    "PII redacted",
-                    pii_type=pii_type,
-                    count=count,
-                    text_preview=text[:100]
-                )
-        
+                # Never log the matched text or the input: it is the PII.
+                logger.debug("PII redacted", pii_type=found_type, count=count)
+
         return redacted_text, pii_counts, was_redacted
 
     def chunk_text(
@@ -283,15 +316,12 @@ class Preprocessor:
             'be', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would',
             'should', 'could', 'may', 'might', 'must', 'can', 'this', 'that',
             'these', 'those', 'i', 'you', 'he', 'she', 'it', 'we', 'they',
-            'me', 'him', 'her', 'us', 'them', 'my', 'your', 'his', 'her', 'its',
+            'me', 'him', 'her', 'us', 'them', 'my', 'your', 'his', 'its',
             'our', 'their', 'what', 'which', 'who', 'whom', 'whose', 'where',
             'when', 'why', 'how', 'all', 'each', 'every', 'both', 'few', 'more',
             'most', 'other', 'some', 'such', 'no', 'nor', 'not', 'only', 'own',
             'same', 'so', 'than', 'too', 'very', 'just', 'now', 'then', 'here',
-            'there', 'when', 'where', 'why', 'how', 'all', 'any', 'both', 'each',
-            'few', 'more', 'most', 'other', 'some', 'such', 'no', 'nor', 'not',
-            'only', 'own', 'same', 'so', 'than', 'too', 'very', 'can', 'will',
-            'just', 'don', 'should', 'now'
+            'there', 'any', 'don'
         }
         
         # Normalize text
@@ -299,7 +329,7 @@ class Preprocessor:
         
         # Remove URLs, emails, and special patterns
         normalized = re.sub(r'https?://\S+|www\.\S+', '', normalized)
-        normalized = re.sub(r'\S+@\S+', '', normalized)
+        normalized = re.sub(r'[^\s@]{1,64}@\S+', '', normalized)
         normalized = re.sub(r'[^\w\s]', ' ', normalized)
         
         # Extract words (2+ characters, alphanumeric)

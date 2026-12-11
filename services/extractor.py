@@ -9,7 +9,7 @@ Extracts structured information from memory content:
 
 import re
 from typing import Dict, Any, List, Optional, Tuple
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import Counter
 import structlog
 
@@ -49,7 +49,7 @@ ENTITY_PATTERNS = {
     ],
     # Email patterns
     "email": [
-        re.compile(r'\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b'),
+        re.compile(r'\b([a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,24})\b'),
     ],
     # URL patterns
     "url": [
@@ -81,7 +81,7 @@ COMMON_WORDS = {
     'could', 'should', 'may', 'might', 'must', 'can', 'this', 'that',
     'these', 'those', 'i', 'you', 'he', 'she', 'it', 'we', 'they',
     'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday',
-    'january', 'february', 'march', 'april', 'may', 'june', 'july',
+    'january', 'february', 'march', 'april', 'june', 'july',
     'august', 'september', 'october', 'november', 'december',
     'today', 'tomorrow', 'yesterday', 'morning', 'afternoon', 'evening', 'night',
 }
@@ -96,19 +96,22 @@ PERSON_INDICATORS = {'met', 'with', 'called', 'emailed', 'told', 'asked', 'spoke
 ORG_INDICATORS = {'company', 'corporation', 'inc', 'ltd', 'llc', 'corp', 'organization', 'institute', 'university'}
 
 # Triple extraction patterns (subject-predicate-object)
+# Subjects are bounded to 4 possessively-matched words and objects to 200 chars:
+# the unbounded originals backtracked quadratically (a 10k-char memory took
+# ~6.5 s, 50k chars several minutes). Possessive quantifiers need Python 3.11+.
 TRIPLE_PATTERNS = [
     # "X is Y" pattern
-    re.compile(r'([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s+(?:is|was|are|were)\s+(?:a|an|the)?\s*([^.!?]+)', re.IGNORECASE),
+    re.compile(r'\b([A-Z][a-z]++(?:\s+[A-Z][a-z]++){0,3})\s+(?:is|was|are|were)\s+(?:a|an|the)?\s*([^.!?\n]{1,200})', re.IGNORECASE),
     # "X has Y" pattern
-    re.compile(r'([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s+(?:has|have|had)\s+(?:a|an|the)?\s*([^.!?]+)', re.IGNORECASE),
+    re.compile(r'\b([A-Z][a-z]++(?:\s+[A-Z][a-z]++){0,3})\s+(?:has|have|had)\s+(?:a|an|the)?\s*([^.!?\n]{1,200})', re.IGNORECASE),
     # "X works at Y" pattern
-    re.compile(r'([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s+(?:works?|worked)\s+(?:at|for)\s+([^.!?]+)', re.IGNORECASE),
+    re.compile(r'\b([A-Z][a-z]++(?:\s+[A-Z][a-z]++){0,3})\s+(?:works?|worked)\s+(?:at|for)\s+([^.!?\n]{1,200})', re.IGNORECASE),
     # "X lives in Y" pattern
-    re.compile(r'([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s+(?:lives?|lived)\s+in\s+([^.!?]+)', re.IGNORECASE),
+    re.compile(r'\b([A-Z][a-z]++(?:\s+[A-Z][a-z]++){0,3})\s+(?:lives?|lived)\s+in\s+([^.!?\n]{1,200})', re.IGNORECASE),
     # "X went to Y" pattern
-    re.compile(r'([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s+(?:went|goes?|going)\s+to\s+([^.!?]+)', re.IGNORECASE),
+    re.compile(r'\b([A-Z][a-z]++(?:\s+[A-Z][a-z]++){0,3})\s+(?:went|goes?|going)\s+to\s+([^.!?\n]{1,200})', re.IGNORECASE),
     # "X met Y" pattern
-    re.compile(r'([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s+met\s+(?:with\s+)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)', re.IGNORECASE),
+    re.compile(r'\b([A-Z][a-z]++(?:\s+[A-Z][a-z]++){0,3})\s+met\s+(?:with\s+)?\b([A-Z][a-z]++(?:\s+[A-Z][a-z]++){0,3})', re.IGNORECASE),
 ]
 
 
@@ -352,7 +355,7 @@ class Extractor:
                 "subject": subject,
                 "predicate": normalized_predicate,
                 "object": obj,
-                "valid_from": reference_date or datetime.utcnow(),
+                "valid_from": reference_date or datetime.now(timezone.utc),
                 "confidence": confidence,
                 "is_temporal": is_temporal,
                 "source_type": "extracted",
@@ -381,7 +384,7 @@ class Extractor:
         """
         # Handle relative dates
         date_lower = date_str.lower().strip()
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         
         if date_lower == "today":
             return now
