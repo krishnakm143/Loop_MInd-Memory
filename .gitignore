@@ -25,3 +25,7 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Packaging
+build/
+dist/

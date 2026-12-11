@@ -14,6 +14,7 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.40,<2.2",
     "alembic>=1.16,<2",
     "asyncpg>=0.30,<1",
+    "aiosqlite>=0.21",  # offline / demo mode (DATABASE_URL=sqlite+aiosqlite://...)
     "psycopg[binary]>=3.2,<4",
     # Redis (queue, perf cache) - redis.asyncio replaces aioredis
     "redis>=6.0,<9",
@@ -39,7 +40,6 @@ dev = [
     "pytest>=8.3,<10",
     "pytest-asyncio>=1.0,<2",
     "pytest-cov>=6.0",
-    "aiosqlite>=0.21",
     "fakeredis>=2.30",
     "ruff>=0.14",
     "mypy>=1.15",

@@ -1,0 +1,18 @@
+# Never bake secrets or local state into the image
+.env
+.env.*
+!.env.example
+keys/
+.git/
+.venv/
+venv/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.log
+.cursor/
