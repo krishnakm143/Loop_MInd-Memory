@@ -7,7 +7,7 @@ Provides bulk operations for efficient data processing:
 """
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from pydantic import BaseModel, Field
@@ -20,6 +20,8 @@ from api.dependencies import get_current_user
 from services.preprocessor import preprocess_text
 from services.antiviral import scan_content
 from services.sector_classifier import classify_sector
+from api.routes.v1.memories import MemoryCreateRequest
+from core.queue.job_queue import JobQueue
 import structlog
 
 logger = structlog.get_logger()
@@ -28,18 +30,17 @@ router = APIRouter(prefix="/v1/batch", tags=["batch"])
 
 
 # Request/Response Models
-class BatchMemoryItem(BaseModel):
-    """Single memory item for batch creation."""
-    content: str
-    tags: List[str] = []
-    metadata: Dict[str, Any] = {}
+class BatchMemoryItem(MemoryCreateRequest):
+    """Single memory item for batch creation (same limits as POST /v1/memories)."""
 
 
 class BatchMemoryRequest(BaseModel):
-    """Request for batch memory creation."""
+    """Request for batch memory creation.
+
+    The old client-controlled ``skip_antiviral`` flag was removed: callers could use
+    it to store unscanned content. Unknown fields are ignored.
+    """
     memories: List[BatchMemoryItem] = Field(..., min_length=1, max_length=100)
-    skip_antiviral: bool = False
-    async_processing: bool = True
 
 
 class BatchMemoryResultItem(BaseModel):
@@ -63,10 +64,10 @@ class BatchMemoryResponse(BaseModel):
 
 class BatchQueryItem(BaseModel):
     """Single query item for batch execution."""
-    query_text: str
-    limit: int = 10
-    filters: Dict[str, Any] = {}
-    sectors: List[str] = []
+    query_text: str = Field(..., min_length=1, max_length=2000)
+    limit: int = Field(10, ge=1, le=100)
+    filters: Dict[str, Any] = Field(default_factory=dict)
+    sectors: List[str] = Field(default_factory=list, max_length=10)
 
 
 class BatchQueryRequest(BaseModel):
@@ -133,46 +134,42 @@ async def batch_create_memories(
     failed = 0
     quarantined = 0
     
+    to_enqueue: List[tuple[Memory, List[str]]] = []
+
     for index, item in enumerate(request.memories):
         try:
-            # Preprocess
             preprocessed = await preprocess_text(item.content)
-            
-            # ANTIVIRAL scan (unless skipped)
-            trust_score = 1.0
-            memory_status = "active"
-            
-            if not request.skip_antiviral:
-                antiviral_result = await scan_content(preprocessed["normalized_text"])
-                if antiviral_result["is_threat"]:
-                    trust_score = antiviral_result["trust_score"]
-                    if antiviral_result["threat_score"] > 0.85:
-                        memory_status = "quarantined"
-                        quarantined += 1
-                        results.append(BatchMemoryResultItem(
-                            index=index,
-                            status="quarantined",
-                            error=f"ANTIVIRAL: {antiviral_result['threat_type']}",
-                        ))
-                        continue
-            
-            # Classify sector
+
+            antiviral_result = await scan_content(preprocessed["normalized_text"])
+            trust_score = 0.5
+            if antiviral_result["action"] == "quarantine":
+                memory_status = "quarantined"
+                trust_score = 0.0
+            elif antiviral_result["action"] == "low_trust":
+                memory_status = "ingested"
+                trust_score = max(0.1, 0.5 - antiviral_result["threat_score"])
+            else:
+                memory_status = "ingested"
+
             sector_result = await classify_sector(preprocessed["normalized_text"])
-            
-            # Create memory
-            content_data = preprocessed["normalized_text"]
-            if isinstance(item.content, dict):
-                content_data = item.content
-                
-            # Merge tags
+
             all_tags = list(item.tags) + preprocessed.get("extracted_tags", [])
             unique_tags = list(dict.fromkeys(all_tags))
-            
+
             memory = Memory(
                 tenant_id=tenant_id,
                 user_id=user_id,
                 type=sector_result["sector"],
-                content=content_data,
+                content={
+                    "original_length": len(item.content),
+                    "normalized_text": preprocessed["normalized_text"],
+                    "language": preprocessed["language"],
+                    "chunks": preprocessed["chunks"],
+                    "pii_redacted": preprocessed["pii_redacted"],
+                    "pii_counts": preprocessed["pii_counts"],
+                    "metadata": preprocessed["metadata"],
+                    "user_metadata": item.metadata,
+                },
                 tags=unique_tags,
                 status=memory_status,
                 importance=0.5,
@@ -182,36 +179,57 @@ async def batch_create_memories(
                     "source": "batch_api",
                     "batch_id": batch_id,
                     "index": index,
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "antiviral": {
+                        "threat_score": antiviral_result["threat_score"],
+                        "action": antiviral_result["action"],
+                    },
                 }],
             )
-            
+
             session.add(memory)
             await session.flush()
-            
+
+            if memory_status == "quarantined":
+                quarantined += 1
+                results.append(BatchMemoryResultItem(
+                    index=index,
+                    memory_id=str(memory.memory_id),
+                    status="quarantined",
+                ))
+                continue
+
+            to_enqueue.append((memory, preprocessed["chunks"]))
             results.append(BatchMemoryResultItem(
                 index=index,
                 memory_id=str(memory.memory_id),
                 status="created",
             ))
             created += 1
-            
-        except Exception as e:
-            logger.error(
-                "Batch memory creation failed",
-                batch_id=batch_id,
-                index=index,
-                error=str(e),
-            )
+
+        except Exception:
+            logger.exception("Batch memory creation failed", batch_id=batch_id, index=index)
             results.append(BatchMemoryResultItem(
                 index=index,
                 status="failed",
-                error=str(e)[:100],
+                error="processing failed",
             ))
             failed += 1
-    
+
     await session.commit()
-    
+
+    # Only after the rows are committed, so the worker can find them.
+    queue = JobQueue()
+    for memory, chunks in to_enqueue:
+        await queue.enqueue_embedding_job(
+            memory_id=str(memory.memory_id),
+            tenant_id=tenant_id,
+            user_id=user_id,
+            content=memory.content,
+            memory_type=memory.type,
+            chunks=chunks,
+        )
+
     processing_time = int((time.time() - start_time) * 1000)
     
     logger.info(
@@ -265,7 +283,7 @@ async def batch_execute_queries(
             # Build query
             stmt = select(Memory).where(
                 Memory.tenant_id == tenant_id,
-                Memory.status == "active",
+                Memory.status.notin_(("quarantined", "deleted")),
             )
             
             # Apply sector filter
@@ -355,9 +373,15 @@ async def batch_delete_memories(
     
     for memory_id in request.memory_ids:
         try:
+            try:
+                memory_uuid = uuid.UUID(memory_id)
+            except ValueError:
+                errors.append({"memory_id": memory_id[:64], "error": "Invalid memory ID format"})
+                failed += 1
+                continue
             # Verify ownership
             stmt = select(Memory).where(
-                Memory.memory_id == memory_id,
+                Memory.memory_id == memory_uuid,
                 Memory.tenant_id == tenant_id,
             )
             result = await session.execute(stmt)
@@ -378,10 +402,11 @@ async def batch_delete_memories(
                 
             deleted += 1
             
-        except Exception as e:
+        except Exception:
+            logger.exception("Batch delete failed", batch_id=batch_id)
             errors.append({
-                "memory_id": memory_id,
-                "error": str(e)[:100],
+                "memory_id": memory_id[:64],
+                "error": "delete failed",
             })
             failed += 1
     

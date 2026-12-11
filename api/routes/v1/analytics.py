@@ -6,7 +6,7 @@ Provides analytics and usage statistics for the memory system:
 - Usage trends over time
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -97,7 +97,7 @@ async def get_analytics_overview(
         - Time-based creation counts
     """
     tenant_id = user.get("tenant_id", "default")
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week_ago = today - timedelta(days=7)
     month_ago = today - timedelta(days=30)
@@ -112,7 +112,8 @@ async def get_analytics_overview(
         
         active_query = select(func.count(Memory.memory_id)).where(
             Memory.tenant_id == tenant_id,
-            Memory.status == "active"
+            # Ingestion writes "ingested"/"processed"; "active" was never set.
+            Memory.status.notin_(("quarantined", "deleted"))
         )
         active_result = await session.execute(active_query)
         active_memories = active_result.scalar() or 0
@@ -205,7 +206,7 @@ async def get_usage_statistics(
         Daily and total usage statistics
     """
     tenant_id = user.get("tenant_id", "default")
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     period_start = now - timedelta(days=days)
     
     try:
@@ -328,7 +329,7 @@ async def get_sector_statistics(
 @router.get("/trends/{metric}", response_model=TrendResponse)
 async def get_metric_trend(
     metric: str,
-    period: str = Query(default="week", regex="^(day|week|month)$"),
+    period: str = Query(default="week", pattern="^(day|week|month)$"),
     session: AsyncSession = Depends(get_async_session),
     user: dict = Depends(get_current_user),
 ) -> TrendResponse:
@@ -344,7 +345,7 @@ async def get_metric_trend(
     tenant_id = user.get("tenant_id", "default")
     
     period_days = {"day": 1, "week": 7, "month": 30}[period]
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     
     try:
         data_points = []

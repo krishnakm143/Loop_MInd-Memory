@@ -15,15 +15,16 @@ Implements the full hybrid retrieval pipeline:
 
 from typing import List, Dict, Any, Optional
 import uuid
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from core.db.session import get_async_session
 from api.dependencies import get_current_user
+from core.constants import MemoryType
 from core.models.memory import Memory
-from core.storage.langcache import get_langcache_store
+from core.storage.langcache import get_langcache_store, request_fingerprint
 from services.hybrid_retriever import hybrid_retrieve
 from services.context_assembler import assemble_context, generate_waypoint_explanation
 from dynamics import gnn_rerank, record_coactivation, boost_memory_strength
@@ -34,15 +35,27 @@ logger = structlog.get_logger()
 
 router = APIRouter(prefix="/v1/query", tags=["query"])
 
+# Memories in these states are never returned to callers or fed to an LLM.
+HIDDEN_STATUSES = frozenset({"quarantined", "deleted"})
+
+
+class QueryFilters(BaseModel):
+    """Supported metadata filters (unknown keys are rejected with 422)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tags: Optional[List[str]] = Field(default=None, max_length=32)
+
 
 class QueryRequest(BaseModel):
     """Request model for querying memories."""
 
     query_text: str = Field(..., description="Query text to search for")
     limit: int = Field(default=10, ge=1, le=100, description="Maximum results to return")
-    filters: Optional[Dict[str, Any]] = Field(default=None, description="Metadata filters")
+    filters: Optional[QueryFilters] = Field(default=None, description="Metadata filters")
     sectors: Optional[List[str]] = Field(
         default=None,
+        max_length=len(MemoryType),
         description="Sectors to search (auto-detected if not specified)"
     )
     include_context: bool = Field(
@@ -68,6 +81,27 @@ class QueryRequest(BaseModel):
         description="Assemble results as LLM-optimized context"
     )
 
+    @field_validator("query_text")
+    @classmethod
+    def _check_query_text(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("query_text cannot be empty")
+        if len(v) > settings.max_query_chars:
+            raise ValueError(f"query_text exceeds {settings.max_query_chars} characters")
+        return v
+
+    @field_validator("sectors")
+    @classmethod
+    def _check_sectors(cls, v: Optional[List[str]]) -> Optional[List[str]]:
+        if v is None:
+            return v
+        allowed = set(MemoryType.values())
+        unknown = [s for s in v if s not in allowed]
+        if unknown:
+            raise ValueError(f"unknown sectors {unknown}; allowed: {sorted(allowed)}")
+        return list(dict.fromkeys(v)) or None  # dedupe, empty list -> auto-detect
+
 
 class WaypointStep(BaseModel):
     """A single step in the retrieval waypoint trace."""
@@ -75,7 +109,7 @@ class WaypointStep(BaseModel):
     step_type: str
     description: str
     contribution: float
-    details: Dict[str, Any] = {}
+    details: Dict[str, Any] = Field(default_factory=dict)
 
 
 class WaypointTrace(BaseModel):
@@ -83,8 +117,8 @@ class WaypointTrace(BaseModel):
     memory_id: str
     final_score: float
     explanation: str
-    factors: Dict[str, float] = {}
-    path: List[WaypointStep] = []
+    factors: Dict[str, float] = Field(default_factory=dict)
+    path: List[WaypointStep] = Field(default_factory=list)
 
 
 class QueryResultItem(BaseModel):
@@ -97,7 +131,7 @@ class QueryResultItem(BaseModel):
     recency_score: float
     sector: str
     source: str  # "vector", "graph", or "both"
-    entities: List[Dict[str, Any]] = []
+    entities: List[Dict[str, Any]] = Field(default_factory=list)
     content: Optional[Dict[str, Any]] = None
     waypoint: Optional[WaypointTrace] = None
     gnn_score: Optional[float] = None
@@ -116,6 +150,33 @@ class QueryResponse(BaseModel):
     waypoint_summary: Optional[List[Dict[str, Any]]] = None  # Summary of all waypoints
 
 
+async def load_visible_memories(
+    session: AsyncSession, tenant_id: str, memory_ids: List[str]
+) -> Dict[str, Memory]:
+    """Fetch the tenant's memories for ``memory_ids`` in ONE query.
+
+    Replaces the previous per-result ``SELECT`` (N+1). IDs that are malformed,
+    belong to another tenant, or are quarantined/deleted are simply absent from
+    the returned mapping, so callers drop them.
+    """
+    uuids = []
+    for memory_id in memory_ids:
+        try:
+            uuids.append(uuid.UUID(str(memory_id)))
+        except ValueError:
+            continue
+    if not uuids:
+        return {}
+    rows = await session.execute(
+        select(Memory).where(
+            Memory.memory_id.in_(uuids),
+            Memory.tenant_id == tenant_id,
+            Memory.status.not_in(HIDDEN_STATUSES),
+        )
+    )
+    return {str(m.memory_id): m for m in rows.scalars()}
+
+
 @router.post("", response_model=QueryResponse)
 async def query_memories(
     request: QueryRequest,
@@ -123,32 +184,16 @@ async def query_memories(
     user: dict = Depends(get_current_user),
 ):
     """Query memories using hybrid retrieval.
-    
-    This endpoint implements the full retrieval pipeline:
-    1. Embed the query text
-    2. Route to relevant sectors (or use specified sectors)
-    3. Perform ANN search on Qdrant
-    4. Expand via graph neighbors (1-2 hops)
-    5. Merge and deduplicate candidates
-    6. Apply hybrid scoring (vector + graph + recency + trust)
-    7. Return top-K results with provenance
-    
-    Results include graph context for explainability.
-    
-    Args:
-        request: Query request with text, filters, and options
-        session: Database session
-        user: Current user from JWT token
-        
-    Returns:
-        Query response with results and metadata
+
+    Pipeline: embed query -> route to sectors -> ANN search on Qdrant -> graph
+    expansion (1-2 hops) -> merge/dedupe -> hybrid scoring (vector + graph +
+    recency + trust) -> top-K with provenance. Only the caller's tenant's
+    non-quarantined memories are ever returned.
     """
     query_id = str(uuid.uuid4())
-    
-    # Extract user info
-    user_id = user.get("user_id", user.get("sub", "unknown"))
-    tenant_id = user.get("tenant_id", user.get("org_id", "default"))
-    
+    user_id = user["user_id"]
+    tenant_id = user["tenant_id"]
+
     logger.info(
         "Query received",
         query_id=query_id,
@@ -156,97 +201,68 @@ async def query_memories(
         tenant_id=tenant_id,
         limit=request.limit,
     )
-    
-    # Check LangCache for cached result (if enabled)
-    cached = False
+
     langcache = get_langcache_store()
-    cache_key = f"{tenant_id}:{request.query_text}:{request.limit}:{str(request.sectors)}"
-    
-    if settings.enable_langcache and langcache.health_check():
-        try:
-            cached_result = langcache.search(prompt=cache_key)
-            if cached_result and isinstance(cached_result, dict):
-                logger.info("Query cache hit", query_id=query_id)
-                # Return cached result
+    fingerprint = request_fingerprint(tenant_id, user_id, request.model_dump())
+    if langcache.health_check():
+        cached_result = await langcache.get(fingerprint, tenant_id, user_id)
+        if cached_result:
+            try:
                 return QueryResponse(
-                    results=cached_result.get("results", []),
-                    total=cached_result.get("total", 0),
-                    query_id=query_id,
-                    query=request.query_text,
-                    sectors_searched=cached_result.get("sectors_searched", []),
-                    cached=True,
+                    **{**cached_result, "query_id": query_id, "cached": True}
                 )
-        except Exception as e:
-            logger.warning("Cache lookup failed", error=str(e))
-    
+            except Exception as e:  # stale/incompatible cache entry
+                logger.warning("Ignoring unusable cache entry", error=str(e))
+
+    filters = request.filters.model_dump(exclude_none=True) if request.filters else None
+
     try:
-        # Perform hybrid retrieval
         retrieval_result = await hybrid_retrieve(
             query=request.query_text,
             tenant_id=tenant_id,
             user_id=user_id,
             sectors=request.sectors,
-            filters=request.filters,
+            filters=filters,
             limit=request.limit,
             graph_hops=request.graph_hops,
             include_context=request.include_context,
         )
-        
+
         results = retrieval_result.get("results", [])
-        
-        # Optional: GNN reranking for better results
+
         if request.use_gnn_rerank and len(results) >= 2:
             try:
                 results = await gnn_rerank(results, top_k=request.limit)
-                logger.debug("GNN reranking applied", result_count=len(results))
             except Exception as e:
                 logger.warning("GNN reranking failed, using original order", error=str(e))
-        
-        # Fetch full memory content for results
-        results_with_content = []
-        memory_ids_for_coactivation = []
-        
+
+        memories = await load_visible_memories(
+            session, tenant_id, [r.get("memory_id") for r in results if r.get("memory_id")]
+        )
+
+        results_with_content: List[QueryResultItem] = []
         for result in results:
-            memory_id = result.get("memory_id")
-            
-            # Optionally fetch full content from database
-            content = None
-            if memory_id:
-                memory_ids_for_coactivation.append(memory_id)
-                try:
-                    memory_uuid = uuid.UUID(memory_id)
-                    db_result = await session.execute(
-                        select(Memory).where(
-                            Memory.memory_id == memory_uuid,
-                            Memory.tenant_id == tenant_id,
-                        )
-                    )
-                    memory = db_result.scalar_one_or_none()
-                    if memory:
-                        # Include normalized text for context
-                        content = {
-                            "text": memory.content.get("normalized_text", "")[:500],  # Truncate
-                            "tags": memory.tags,
-                            "importance": memory.importance,
-                            "trust_score": memory.trust_score,
-                        }
-                        # Boost memory strength on retrieval
-                        try:
-                            await boost_memory_strength(
-                                memory_id=memory_id,
-                                current_strength=memory.importance,
-                                access_type="retrieve",
-                            )
-                        except Exception:
-                            pass  # Non-critical
-                except Exception as e:
-                    logger.warning(
-                        "Failed to fetch memory content",
-                        memory_id=memory_id,
-                        error=str(e),
-                    )
-            
-            # Generate waypoint trace if requested
+            memory_id = str(result.get("memory_id") or "")
+            memory = memories.get(memory_id)
+            if memory is None:
+                # Not this tenant's, quarantined, or stale index entry: never return it.
+                continue
+
+            content = {
+                "text": (memory.content or {}).get("normalized_text", "")[:500],
+                "tags": memory.tags,
+                "importance": memory.importance,
+                "trust_score": memory.trust_score,
+            }
+            try:
+                await boost_memory_strength(
+                    memory_id=memory_id,
+                    current_strength=memory.importance,
+                    access_type="retrieve",
+                )
+            except Exception:
+                pass  # Non-critical
+
             waypoint = None
             if request.include_waypoints:
                 try:
@@ -256,15 +272,13 @@ async def query_memories(
                         final_score=waypoint_data.get("final_score", 0.0),
                         explanation=waypoint_data.get("explanation", ""),
                         factors=waypoint_data.get("factors", {}),
-                        path=[
-                            WaypointStep(**step) for step in waypoint_data.get("path", [])
-                        ],
+                        path=[WaypointStep(**step) for step in waypoint_data.get("path", [])],
                     )
                 except Exception as e:
                     logger.warning("Failed to generate waypoint", error=str(e))
-            
+
             results_with_content.append(QueryResultItem(
-                memory_id=result.get("memory_id", ""),
+                memory_id=memory_id,
                 score=result.get("score", 0.0),
                 vector_score=result.get("vector_score", 0.0),
                 graph_score=result.get("graph_score", 0.0),
@@ -276,27 +290,22 @@ async def query_memories(
                 waypoint=waypoint,
                 gnn_score=result.get("gnn_score"),
             ))
-        
-        # Record coactivation for co-retrieved memories
-        if len(memory_ids_for_coactivation) >= 2:
+
+        if len(results_with_content) >= 2:
             try:
                 await record_coactivation(
-                    memory_ids=memory_ids_for_coactivation[:10],  # Limit to top 10
+                    memory_ids=[r.memory_id for r in results_with_content[:10]],
                     context="query_retrieval",
                 )
             except Exception as e:
                 logger.warning("Failed to record coactivation", error=str(e))
-        
-        # Assemble context if requested
+
         assembled_context = None
         waypoint_summary = None
-        
         if request.assemble_for_llm or request.include_waypoints:
             try:
-                # Build memory dicts for assembler
-                memories_for_assembly = []
-                for r in results_with_content:
-                    mem_dict = {
+                memories_for_assembly = [
+                    {
                         "memory_id": r.memory_id,
                         "score": r.score,
                         "vector_score": r.vector_score,
@@ -309,8 +318,8 @@ async def query_memories(
                         "content": r.content.get("text", "") if r.content else "",
                         "entities": r.entities,
                     }
-                    memories_for_assembly.append(mem_dict)
-                
+                    for r in results_with_content
+                ]
                 context_result = await assemble_context(
                     memories=memories_for_assembly,
                     query=request.query_text,
@@ -318,16 +327,13 @@ async def query_memories(
                     include_provenance=True,
                     format_for_llm=request.assemble_for_llm,
                 )
-                
                 if request.assemble_for_llm:
                     assembled_context = context_result.get("context", "")
-                
                 if request.include_waypoints:
                     waypoint_summary = context_result.get("waypoint_summary", [])
-                    
             except Exception as e:
                 logger.warning("Context assembly failed", error=str(e))
-        
+
         response = QueryResponse(
             results=results_with_content,
             total=retrieval_result.get("total", 0),
@@ -338,49 +344,37 @@ async def query_memories(
             assembled_context=assembled_context,
             waypoint_summary=waypoint_summary,
         )
-        
-        # Cache the result (if enabled)
-        if settings.enable_langcache and langcache.health_check():
-            try:
-                langcache.set(
-                    prompt=cache_key,
-                    response={
-                        "results": [r.dict() for r in results_with_content],
-                        "total": response.total,
-                        "sectors_searched": response.sectors_searched,
-                    }
-                )
-            except Exception as e:
-                logger.warning("Cache write failed", error=str(e))
-        
+
+        if langcache.health_check():
+            await langcache.set(
+                fingerprint,
+                tenant_id,
+                user_id,
+                response.model_dump(exclude={"query_id", "cached"}),
+            )
+
         logger.info(
             "Query completed",
             query_id=query_id,
             result_count=len(results_with_content),
             total_candidates=response.total,
-            sectors=response.sectors_searched,
-            gnn_reranked=request.use_gnn_rerank,
-            waypoints_included=request.include_waypoints,
         )
-        
         return response
-        
-    except Exception as e:
-        logger.error(
-            "Query failed",
-            query_id=query_id,
-            error=str(e),
-        )
+
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Query failed", query_id=query_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Query failed: {str(e)}",
+            detail=f"Query failed (query_id={query_id})",
         )
 
 
 @router.post("/simple")
 async def simple_query(
-    query_text: str,
-    limit: int = 10,
+    query_text: str = Query(..., min_length=1, max_length=2_000),
+    limit: int = Query(default=10, ge=1, le=100),
     session: AsyncSession = Depends(get_async_session),
     user: dict = Depends(get_current_user),
 ):
@@ -396,28 +390,30 @@ async def simple_query(
         Simple query results
     """
     query_id = str(uuid.uuid4())
-    tenant_id = user.get("tenant_id", user.get("org_id", "default"))
-    
+    tenant_id = user["tenant_id"]
+
     try:
         retrieval_result = await hybrid_retrieve(
             query=query_text,
             tenant_id=tenant_id,
+            user_id=user["user_id"],
             sectors=["semantic", "episodic"],  # Default sectors
             limit=limit,
             graph_hops=0,  # No graph expansion
             include_context=False,
         )
-        
-        return {
-            "query_id": query_id,
-            "results": retrieval_result.get("results", []),
-            "total": retrieval_result.get("total", 0),
-        }
-        
-    except Exception as e:
+        results = retrieval_result.get("results", [])
+        visible = await load_visible_memories(
+            session, tenant_id, [r.get("memory_id") for r in results]
+        )
+        results = [r for r in results if str(r.get("memory_id")) in visible]
+        return {"query_id": query_id, "results": results, "total": len(results)}
+
+    except Exception:
+        logger.exception("Simple query failed", query_id=query_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Query failed: {str(e)}",
+            detail=f"Query failed (query_id={query_id})",
         )
 
 
@@ -443,59 +439,45 @@ async def query_for_context(
         Assembled context ready for LLM
     """
     query_id = str(uuid.uuid4())
-    tenant_id = user.get("tenant_id", user.get("org_id", "default"))
-    user_id = user.get("user_id", user.get("sub", "unknown"))
-    
+    tenant_id = user["tenant_id"]
+    user_id = user["user_id"]
+
     try:
-        # Perform hybrid retrieval
         retrieval_result = await hybrid_retrieve(
             query=request.query_text,
             tenant_id=tenant_id,
             user_id=user_id,
             sectors=request.sectors,
-            filters=request.filters,
+            filters=request.filters.model_dump(exclude_none=True) if request.filters else None,
             limit=request.limit,
             graph_hops=request.graph_hops,
             include_context=True,
         )
-        
+
         results = retrieval_result.get("results", [])
-        
-        # Fetch memory content
+        memories = await load_visible_memories(
+            session, tenant_id, [r.get("memory_id") for r in results]
+        )
+
         memories_for_assembly = []
         for result in results:
-            memory_id = result.get("memory_id")
-            content = ""
-            
-            if memory_id:
-                try:
-                    memory_uuid = uuid.UUID(memory_id)
-                    db_result = await session.execute(
-                        select(Memory).where(
-                            Memory.memory_id == memory_uuid,
-                            Memory.tenant_id == tenant_id,
-                        )
-                    )
-                    memory = db_result.scalar_one_or_none()
-                    if memory:
-                        content = memory.content.get("normalized_text", "")
-                except Exception:
-                    pass
-            
+            memory = memories.get(str(result.get("memory_id")))
+            if memory is None:
+                continue  # other tenant / quarantined / stale index entry
             memories_for_assembly.append({
-                "memory_id": memory_id,
+                "memory_id": str(memory.memory_id),
                 "score": result.get("score", 0.0),
                 "vector_score": result.get("vector_score", 0.0),
                 "graph_score": result.get("graph_score", 0.0),
                 "recency_score": result.get("recency_score", 0.0),
-                "trust_score": result.get("trust_score", 0.5),
-                "importance": result.get("importance", 0.5),
+                "trust_score": memory.trust_score,
+                "importance": memory.importance,
                 "sector": result.get("sector", ""),
                 "source": result.get("source", "vector"),
-                "content": content,
+                "content": (memory.content or {}).get("normalized_text", ""),
                 "entities": result.get("entities", []),
             })
-        
+
         # Assemble context for LLM
         context_result = await assemble_context(
             memories=memories_for_assembly,
@@ -514,11 +496,11 @@ async def query_for_context(
             "sectors_searched": retrieval_result.get("sectors_searched", []),
         }
         
-    except Exception as e:
-        logger.error("Context query failed", error=str(e))
+    except Exception:
+        logger.exception("Context query failed", query_id=query_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Context query failed: {str(e)}",
+            detail=f"Context query failed (query_id={query_id})",
         )
 
 
@@ -590,7 +572,8 @@ async def explain_retrieval(
     except HTTPException:
         raise
     except Exception as e:
+        logger.error("Explain failed", error=str(e))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to explain retrieval: {str(e)}",
+            detail="Failed to explain retrieval",
         )
