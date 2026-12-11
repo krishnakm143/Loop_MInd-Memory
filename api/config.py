@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         case_sensitive=False,
         extra="ignore",
+        env_ignore_empty=True,  # "KEY=" in an env file means "use the default"
     )
 
     environment: Literal["development", "test", "production"] = Field(

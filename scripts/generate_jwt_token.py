@@ -4,12 +4,12 @@
 """
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from api.config import settings  # noqa: E402
 from api.routes.v1.auth import create_access_token  # noqa: E402
 
 
@@ -20,7 +20,8 @@ def main() -> None:
     parser.add_argument("--minutes", type=int, default=None, help="Lifetime in minutes")
     args = parser.parse_args()
 
-    if settings.jwt_secret_key is None:
+    if not os.environ.get("JWT_SECRET_KEY"):
+        # Settings would fall back to a random per-process secret the API won't share.
         sys.exit("JWT_SECRET_KEY is not set; the API would not accept this token.")
 
     token = create_access_token(args.user_id, args.tenant_id, expires_minutes=args.minutes)

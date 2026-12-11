@@ -138,6 +138,7 @@ async def test_redis_outage_still_stores_memory(client, auth_headers, redis_serv
     redis_server.connected = False
     r = await _ingest(client, auth_headers)
     assert r.status_code == 200, r.text
+    assert "could not be queued" in r.json()["message"]
     r = await client.get(f"/v1/memories/{r.json()['memory_id']}", headers=auth_headers)
     assert r.status_code == 200
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from api.config import settings
 from core.storage import perf_cache
 from core.storage.langcache import LangCacheStore, request_fingerprint
@@ -63,6 +65,7 @@ class _FakeLangCache:
 
 
 async def test_langcache_never_serves_other_tenant():
+    pytest.importorskip("langcache")
     fp = request_fingerprint("tenant-a", "alice", {"q": 1})
     leaked = SimpleNamespace(prompt=fp, response=json.dumps({"results": ["secret"]}), attributes={"tenant_id": "tenant-b"})
     store = LangCacheStore()
@@ -71,6 +74,7 @@ async def test_langcache_never_serves_other_tenant():
 
 
 async def test_langcache_roundtrip_and_garbage():
+    pytest.importorskip("langcache")
     store = LangCacheStore()
     store.lang_cache, store._connected = _FakeLangCache([]), True
     fp = request_fingerprint("tenant-a", "alice", {"q": 1})

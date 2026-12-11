@@ -380,7 +380,11 @@ async def create_memory(
         return MemoryResponse(
             memory_id=str(memory.memory_id),
             status=memory.status,
-            message="Memory ingested, preprocessed, and graph-indexed successfully",
+            message=(
+                "Memory ingested; embedding queued"
+                if enqueued
+                else "Memory stored, but the embedding job could not be queued (Redis unavailable)"
+            ),
         )
         
     except HTTPException:
