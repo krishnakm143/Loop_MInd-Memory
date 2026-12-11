@@ -88,7 +88,7 @@ async def check_postgres_health(session: AsyncSession) -> ServiceHealth:
         return ServiceHealth(
             service="postgresql",
             status="unhealthy",
-            details=str(e)[:100],
+            details="unreachable",  # no exception text: these endpoints are public
             last_check=datetime.now(timezone.utc),
         )
 
@@ -111,7 +111,7 @@ async def check_redis_health() -> ServiceHealth:
         return ServiceHealth(
             service="redis",
             status="unhealthy",
-            details=str(e)[:100],
+            details="unreachable",  # no exception text: these endpoints are public
             last_check=datetime.now(timezone.utc),
         )
 
@@ -134,7 +134,7 @@ async def check_qdrant_health() -> ServiceHealth:
         return ServiceHealth(
             service="qdrant",
             status="unhealthy",
-            details=str(e)[:100],
+            details="unreachable",  # no exception text: these endpoints are public
             last_check=datetime.now(timezone.utc),
         )
 
@@ -158,7 +158,7 @@ async def check_neo4j_health() -> ServiceHealth:
         return ServiceHealth(
             service="neo4j",
             status="unhealthy",
-            details=str(e)[:100],
+            details="unreachable",  # no exception text: these endpoints are public
             last_check=datetime.now(timezone.utc),
         )
 

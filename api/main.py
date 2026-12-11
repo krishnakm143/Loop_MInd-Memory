@@ -43,11 +43,12 @@ async def lifespan(app: FastAPI):
     # Startup
     logger.info("Starting LoopMind_Memory HSG v4 API")
     
-    try:
-        await init_db()
-        logger.info("Database initialized")
-    except Exception as e:
-        logger.error("Failed to initialize database", error=str(e))
+    if settings.auto_create_tables:
+        try:
+            await init_db()
+            logger.info("Database initialized")
+        except Exception as e:
+            logger.error("Failed to initialize database", error=str(e))
 
     pool_manager = get_pool_manager()
     if settings.warmup_connections:

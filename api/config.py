@@ -77,6 +77,10 @@ class Settings(BaseSettings):
     warmup_connections: bool = Field(
         default=True, description="Probe all backing services on startup"
     )
+    auto_create_tables: bool = Field(
+        default=True,
+        description="create_all() on startup (dev/SQLite); set false when Alembic owns the schema",
+    )
 
     # Input limits (defence against oversized payloads)
     max_memory_chars: int = Field(default=50_000, ge=1, description="Max memory content length")
