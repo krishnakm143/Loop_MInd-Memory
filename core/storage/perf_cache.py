@@ -12,11 +12,14 @@ Target: Reduce p50 latency from ~150ms to <100ms.
 """
 
 import hashlib
+import time
 import json
 import structlog
 from typing import Any, Dict, List, Optional
 from datetime import datetime
 import redis.asyncio as redis
+
+from core.storage.redis_client import get_redis
 
 from api.config import settings
 
@@ -41,8 +44,18 @@ CACHE_PREFIX = {
 
 
 def _hash_key(data: str) -> str:
-    """Create a short hash for cache keys."""
-    return hashlib.sha256(data.encode()).hexdigest()[:16]
+    """Create a hash for cache keys."""
+    return hashlib.sha256(data.encode()).hexdigest()[:32]
+
+
+def _embedding_key(text: str) -> str:
+    """Embedding cache key, namespaced by provider/model/dimension.
+
+    Without the namespace, switching EMBEDDING_MODEL or EMBEDDING_DIMENSION would
+    serve vectors of the wrong model or size from cache.
+    """
+    ns = f"{settings.embedding_model}:{settings.openai_embedding_model}:{settings.embedding_dimension}"
+    return f"{CACHE_PREFIX['embedding']}{_hash_key(ns + ':' + text)}"
 
 
 class PerformanceCache:
@@ -61,40 +74,40 @@ class PerformanceCache:
         self._client: Optional[redis.Redis] = None
         self._connected = False
         self._enabled = True  # Can be disabled for testing
+        self._retry_at = 0.0
     
+    def _backing_off(self) -> bool:
+        """True while the cache is explicitly disabled or waiting to retry Redis."""
+        if self._enabled:
+            return False
+        return self._retry_at == 0.0 or time.monotonic() < self._retry_at
+
     async def _ensure_connected(self):
         """Ensure Redis connection is established."""
         if self._connected and self._client:
             return
-        
+        if self._backing_off():
+            return
+
         try:
-            # Build Redis URL
-            if settings.redis_username and settings.redis_password:
-                redis_url = f"redis://{settings.redis_username}:{settings.redis_password}@{settings.redis_host}:{settings.redis_port}/0"
-            elif settings.redis_password:
-                redis_url = f"redis://:{settings.redis_password}@{settings.redis_host}:{settings.redis_port}/0"
-            else:
-                redis_url = settings.redis_url
-            
-            self._client = await redis.from_url(
-                redis_url,
-                encoding="utf-8",
-                decode_responses=True,
-            )
+            self._client = get_redis()
             await self._client.ping()
             self._connected = True
+            self._enabled = True
             logger.info("Performance cache connected to Redis")
-            
+
         except Exception as e:
+            # Back off instead of disabling the cache for the lifetime of the process.
             logger.warning("Performance cache connection failed", error=str(e))
+            self._client = None
             self._enabled = False
+            self._retry_at = time.monotonic() + 30
     
     async def close(self):
         """Close Redis connection."""
-        if self._client:
-            await self._client.close()
-            self._client = None
-            self._connected = False
+        # The shared pool is owned by core.storage.redis_client; just drop the reference.
+        self._client = None
+        self._connected = False
     
     # =========================================================================
     # Embedding Cache
@@ -109,7 +122,7 @@ class PerformanceCache:
         Returns:
             Cached embedding or None if not found
         """
-        if not self._enabled:
+        if self._backing_off():
             return None
         
         await self._ensure_connected()
@@ -117,7 +130,7 @@ class PerformanceCache:
             return None
         
         try:
-            key = f"{CACHE_PREFIX['embedding']}{_hash_key(text)}"
+            key = _embedding_key(text)
             cached = await self._client.get(key)
             
             if cached:
@@ -140,7 +153,7 @@ class PerformanceCache:
         Returns:
             True if cached successfully
         """
-        if not self._enabled:
+        if self._backing_off():
             return False
         
         await self._ensure_connected()
@@ -148,7 +161,7 @@ class PerformanceCache:
             return False
         
         try:
-            key = f"{CACHE_PREFIX['embedding']}{_hash_key(text)}"
+            key = _embedding_key(text)
             await self._client.setex(
                 key,
                 CACHE_TTL["embedding"],
@@ -172,7 +185,7 @@ class PerformanceCache:
         Returns:
             Dict mapping text index to embedding (only for cache hits)
         """
-        if not self._enabled or not texts:
+        if self._backing_off() or not texts:
             return {}
         
         await self._ensure_connected()
@@ -180,7 +193,7 @@ class PerformanceCache:
             return {}
         
         try:
-            keys = [f"{CACHE_PREFIX['embedding']}{_hash_key(t)}" for t in texts]
+            keys = [_embedding_key(t) for t in texts]
             cached = await self._client.mget(keys)
             
             results = {}
@@ -215,7 +228,7 @@ class PerformanceCache:
         Returns:
             True if cached successfully
         """
-        if not self._enabled or not texts:
+        if self._backing_off() or not texts:
             return False
         
         await self._ensure_connected()
@@ -225,8 +238,8 @@ class PerformanceCache:
         try:
             pipe = self._client.pipeline()
             
-            for text, embedding in zip(texts, embeddings):
-                key = f"{CACHE_PREFIX['embedding']}{_hash_key(text)}"
+            for text, embedding in zip(texts, embeddings, strict=True):
+                key = _embedding_key(text)
                 pipe.setex(key, CACHE_TTL["embedding"], json.dumps(embedding))
             
             await pipe.execute()
@@ -249,7 +262,7 @@ class PerformanceCache:
         Returns:
             Cached classification result or None
         """
-        if not self._enabled:
+        if self._backing_off():
             return None
         
         await self._ensure_connected()
@@ -284,7 +297,7 @@ class PerformanceCache:
         Returns:
             True if cached successfully
         """
-        if not self._enabled:
+        if self._backing_off():
             return False
         
         await self._ensure_connected()
@@ -324,7 +337,7 @@ class PerformanceCache:
         Returns:
             Cached neighbors or None
         """
-        if not self._enabled:
+        if self._backing_off():
             return None
         
         await self._ensure_connected()
@@ -364,7 +377,7 @@ class PerformanceCache:
         Returns:
             True if cached successfully
         """
-        if not self._enabled:
+        if self._backing_off():
             return False
         
         await self._ensure_connected()
@@ -405,7 +418,7 @@ class PerformanceCache:
         Returns:
             Cached results or None
         """
-        if not self._enabled:
+        if self._backing_off():
             return None
         
         await self._ensure_connected()
@@ -445,7 +458,7 @@ class PerformanceCache:
         Returns:
             True if cached successfully
         """
-        if not self._enabled:
+        if self._backing_off():
             return False
         
         await self._ensure_connected()
@@ -478,7 +491,7 @@ class PerformanceCache:
         Args:
             memory_id: Memory ID to invalidate
         """
-        if not self._enabled:
+        if self._backing_off():
             return
         
         await self._ensure_connected()
@@ -501,7 +514,7 @@ class PerformanceCache:
     
     async def clear_all(self):
         """Clear all performance caches."""
-        if not self._enabled:
+        if self._backing_off():
             return
         
         await self._ensure_connected()
@@ -524,7 +537,7 @@ class PerformanceCache:
         Returns:
             Dict with cache stats
         """
-        if not self._enabled:
+        if self._backing_off():
             return {"enabled": False}
         
         await self._ensure_connected()

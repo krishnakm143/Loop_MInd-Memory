@@ -67,8 +67,8 @@ async def main():
     # Step 3: Check queue
     print("\n3. Checking Redis queue...")
     queue = JobQueue()
-    if queue.health_check():
-        queue_length = queue.get_queue_length()
+    if await queue.health_check():
+        queue_length = await queue.get_queue_length()
         print(f"   [OK] Queue is healthy")
         print(f"   Queue length: {queue_length}")
     else:
@@ -80,7 +80,7 @@ async def main():
     from workers.embedding_worker import process_embedding_job
     
     # Dequeue and process
-    job_data = queue.dequeue_embedding_job(timeout=5)
+    job_data = await queue.dequeue_embedding_job(timeout=5)
     if job_data:
         print(f"   [OK] Job dequeued: {job_data.get('memory_id')}")
         result = await process_embedding_job(job_data)
@@ -102,7 +102,7 @@ async def main():
         
         # Check collections
         try:
-            collections = vector_store.client.get_collections()
+            collections = await vector_store.client.get_collections()
             print(f"   Collections found: {len(collections.collections)}")
             for col in collections.collections:
                 print(f"     - {col.name}")
@@ -117,7 +117,7 @@ async def main():
                             try:
                                 from qdrant_client.models import Filter, FieldCondition, MatchValue
                                 
-                                results = vector_store.client.scroll(
+                                results = await vector_store.client.scroll(
                                     collection_name=collection_name,
                                     scroll_filter=Filter(
                                         must=[

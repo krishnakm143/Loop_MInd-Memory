@@ -10,7 +10,7 @@ This script tests:
 
 import asyncio
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # Add project root to path
@@ -133,7 +133,7 @@ async def test_decay_engine():
     
     # Test 1: Calculate decay for different time periods
     print("\n1. Testing decay over time (semantic memory, importance=0.5)...")
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     
     test_periods = [1, 7, 30, 90, 180, 365]
     for days in test_periods:
@@ -406,11 +406,11 @@ async def test_integration():
     # Step 2: Apply decay to importance
     print("\n3. Calculating decay for each memory...")
     engine = get_decay_engine()
-    from datetime import datetime, timedelta
+    from datetime import datetime, timedelta, timezone
     
     for mem in reranked:
         days_old = int(mem['memory_id'].split('-')[1]) * 10  # Simulate age
-        last_accessed = datetime.utcnow() - timedelta(days=days_old)
+        last_accessed = datetime.now(timezone.utc) - timedelta(days=days_old)
         
         decayed_strength = engine.calculate_decay(
             current_strength=mem['importance'],

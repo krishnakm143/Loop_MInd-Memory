@@ -9,7 +9,7 @@ Implements memory decay similar to human memory:
 
 import math
 from typing import List, Dict, Any, Optional
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 import structlog
 
@@ -107,15 +107,17 @@ class DecayEngine:
             return 0.0
         
         # Calculate days since last access
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         if isinstance(last_accessed, str):
             try:
                 last_accessed = datetime.fromisoformat(last_accessed.replace("Z", "+00:00"))
-                if last_accessed.tzinfo is not None:
-                    last_accessed = last_accessed.replace(tzinfo=None)
+                if last_accessed.tzinfo is None:
+                    last_accessed = last_accessed.replace(tzinfo=timezone.utc)
             except (ValueError, AttributeError):
                 last_accessed = now
         
+        if isinstance(last_accessed, datetime) and last_accessed.tzinfo is None:
+            last_accessed = last_accessed.replace(tzinfo=timezone.utc)
         delta = now - last_accessed
         days_since = delta.total_seconds() / 86400  # Convert to days
         
@@ -188,7 +190,7 @@ class DecayEngine:
         for memory in memories:
             memory_id = memory.get("memory_id", "")
             original_strength = memory.get("strength", memory.get("importance", 0.5))
-            last_accessed = memory.get("last_accessed", memory.get("updated_at", datetime.utcnow()))
+            last_accessed = memory.get("last_accessed", memory.get("updated_at", datetime.now(timezone.utc)))
             sector = memory.get("sector", memory.get("type", "semantic"))
             importance = memory.get("importance", 0.5)
             access_count = memory.get("access_count", 1)
@@ -204,14 +206,16 @@ class DecayEngine:
             decay_applied = original_strength - new_strength
             
             # Calculate days since access for reporting
-            now = datetime.utcnow()
+            now = datetime.now(timezone.utc)
             if isinstance(last_accessed, str):
                 try:
                     last_accessed = datetime.fromisoformat(last_accessed.replace("Z", "+00:00"))
-                    if last_accessed.tzinfo is not None:
-                        last_accessed = last_accessed.replace(tzinfo=None)
+                    if last_accessed.tzinfo is None:
+                        last_accessed = last_accessed.replace(tzinfo=timezone.utc)
                 except (ValueError, AttributeError):
                     last_accessed = now
+            if isinstance(last_accessed, datetime) and last_accessed.tzinfo is None:
+                last_accessed = last_accessed.replace(tzinfo=timezone.utc)
             days_since = (now - last_accessed).total_seconds() / 86400
             
             results.append(DecayResult(

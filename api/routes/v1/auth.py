@@ -1,25 +1,33 @@
-"""Authentication endpoints for JWT token generation."""
+"""Development-only token minting endpoints.
+
+These endpoints issue a JWT for *any* user/tenant, so they are only mounted when
+``ENABLE_DEV_AUTH=true`` (never allowed in production). Real deployments should
+use their identity provider to mint tokens signed with ``JWT_SECRET_KEY``.
+"""
 
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, HTTPException, status
-from pydantic import BaseModel
-from jose import jwt
+
+import jwt
+from fastapi import APIRouter
+from pydantic import BaseModel, Field
 
 from api.config import settings
 
-router = APIRouter(prefix="/v1/auth", tags=["auth"])
+router = APIRouter(prefix="/v1/auth", tags=["auth (development only)"])
+
+_ID_PATTERN = r"^[A-Za-z0-9_.@:-]{1,128}$"
 
 
 class TokenRequest(BaseModel):
     """Request model for token generation."""
-    
-    user_id: str = "test_user"
-    tenant_id: str = "default_tenant"
+
+    user_id: str = Field(default="test_user", pattern=_ID_PATTERN)
+    tenant_id: str = Field(default="default_tenant", pattern=_ID_PATTERN)
 
 
 class TokenResponse(BaseModel):
     """Response model for token generation."""
-    
+
     access_token: str
     token_type: str = "bearer"
     expires_in: int
@@ -27,59 +35,31 @@ class TokenResponse(BaseModel):
     tenant_id: str
 
 
-@router.post("/token", response_model=TokenResponse)
-async def generate_token(request: TokenRequest):
-    """Generate a JWT access token for API testing.
-    
-    This endpoint is for development/testing purposes only.
-    In production, tokens should be generated through a proper authentication flow.
-    
-    Args:
-        request: Token request with user_id and tenant_id
-        
-    Returns:
-        Token response with access token and metadata
-    """
-    # Calculate expiration time
+def create_access_token(user_id: str, tenant_id: str, expires_minutes: int | None = None) -> str:
+    """Sign a JWT with the configured secret (also used by scripts and tests)."""
     now = datetime.now(timezone.utc)
-    expire = now + timedelta(
-        minutes=settings.jwt_access_token_expire_minutes
-    )
-    
-    # Create JWT payload
+    minutes = expires_minutes or settings.jwt_access_token_expire_minutes
     payload = {
-        "sub": request.user_id,  # Subject (user ID)
-        "tenant_id": request.tenant_id,
-        "exp": int(expire.timestamp()),  # Expiration time (Unix timestamp)
-        "iat": int(now.timestamp()),  # Issued at (Unix timestamp)
+        "sub": user_id,
+        "tenant_id": tenant_id,
+        "iat": now,
+        "exp": now + timedelta(minutes=minutes),
     }
-    
-    # Generate token using python-jose (same library used in authentication)
-    token = jwt.encode(
-        payload,
-        settings.jwt_secret_key,
-        algorithm=settings.jwt_algorithm,
-    )
-    
+    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+
+
+@router.post("/token", response_model=TokenResponse)
+async def generate_token(request: TokenRequest) -> TokenResponse:
+    """Mint a JWT for local testing (Swagger "Authorize" button, curl, SDK)."""
     return TokenResponse(
-        access_token=token,
-        token_type="bearer",
-        expires_in=settings.jwt_access_token_expire_minutes * 60,  # Convert to seconds
+        access_token=create_access_token(request.user_id, request.tenant_id),
+        expires_in=settings.jwt_access_token_expire_minutes * 60,
         user_id=request.user_id,
         tenant_id=request.tenant_id,
     )
 
 
-@router.get("/token/quick")
-async def generate_quick_token():
-    """Generate a quick test token with default values.
-    
-    Convenience endpoint for quick token generation during development.
-    Uses default user_id="test_user" and tenant_id="default_tenant".
-    
-    Returns:
-        Token response with access token
-    """
-    request = TokenRequest()
-    return await generate_token(request)
-
+@router.get("/token/quick", response_model=TokenResponse)
+async def generate_quick_token() -> TokenResponse:
+    """Mint a token for ``test_user`` / ``default_tenant``."""
+    return await generate_token(TokenRequest())

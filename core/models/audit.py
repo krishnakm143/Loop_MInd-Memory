@@ -1,10 +1,10 @@
 """Audit ledger database model for append-only event logging."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from sqlalchemy import String, DateTime, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy.dialects.postgresql import UUID, JSONB
+from core.models.types import JSONB, UUID
 import uuid
 
 from core.models.memory import Base
@@ -26,7 +26,7 @@ class AuditLedger(Base):
     # Event metadata
     timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        default=datetime.utcnow,
+        default=lambda: datetime.now(timezone.utc),
         nullable=False,
         index=True,
     )

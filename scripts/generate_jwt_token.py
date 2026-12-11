@@ -1,69 +1,35 @@
-"""Script to generate JWT tokens for API testing."""
+"""Mint a JWT for local API testing, signed with JWT_SECRET_KEY from the environment.
 
-import asyncio
+    JWT_SECRET_KEY=... python scripts/generate_jwt_token.py --user-id alice --tenant-id acme
+"""
+
+import argparse
 import sys
 from pathlib import Path
 
-# Add project root to path
-project_root = Path(__file__).parent.parent
-sys.path.insert(0, str(project_root))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from api.routes.v1.auth import generate_token, TokenRequest
-from api.config import settings
+from api.config import settings  # noqa: E402
+from api.routes.v1.auth import create_access_token  # noqa: E402
 
 
-async def main():
-    """Generate a JWT token for testing."""
-    import argparse
-    
-    parser = argparse.ArgumentParser(description="Generate JWT token for API testing")
-    parser.add_argument(
-        "--user-id",
-        default="test_user",
-        help="User ID for the token (default: test_user)",
-    )
-    parser.add_argument(
-        "--tenant-id",
-        default="default_tenant",
-        help="Tenant ID for the token (default: default_tenant)",
-    )
-    parser.add_argument(
-        "--secret",
-        default=None,
-        help="JWT secret key (default: from settings)",
-    )
-    
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate a JWT for API testing")
+    parser.add_argument("--user-id", default="test_user")
+    parser.add_argument("--tenant-id", default="default_tenant")
+    parser.add_argument("--minutes", type=int, default=None, help="Lifetime in minutes")
     args = parser.parse_args()
-    
-    # Override secret if provided
-    if args.secret:
-        settings.jwt_secret_key = args.secret
-    
-    request = TokenRequest(user_id=args.user_id, tenant_id=args.tenant_id)
-    result = await generate_token(request)
-    
-    print("\n" + "=" * 70)
-    print("JWT Token Generated Successfully")
-    print("=" * 70)
-    print(f"\nToken: {result.access_token}")
-    print(f"\nToken Type: {result.token_type}")
-    print(f"Expires In: {result.expires_in} seconds ({result.expires_in // 60} minutes)")
-    print(f"User ID: {result.user_id}")
-    print(f"Tenant ID: {result.tenant_id}")
-    print(f"\nSecret Key: {settings.jwt_secret_key}")
-    print(f"Algorithm: {settings.jwt_algorithm}")
-    print("\n" + "=" * 70)
-    print("\nTo use in Swagger UI:")
-    print("1. Click the 'Authorize' button (lock icon) at the top right")
-    print("2. Enter the token in the 'Value' field")
-    print("3. Click 'Authorize'")
-    print("4. Click 'Close'")
-    print("\nTo use with curl:")
-    print(f'curl -H "Authorization: Bearer {result.access_token}" http://localhost:8000/v1/memories')
-    print("\n" + "=" * 70 + "\n")
+
+    if settings.jwt_secret_key is None:
+        sys.exit("JWT_SECRET_KEY is not set; the API would not accept this token.")
+
+    token = create_access_token(args.user_id, args.tenant_id, expires_minutes=args.minutes)
+    print(token)
+    print(
+        f'\ncurl -H "Authorization: Bearer {token}" http://localhost:8000/v1/memories/<id>',
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
-
-
+    main()

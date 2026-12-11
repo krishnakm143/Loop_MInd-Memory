@@ -120,7 +120,7 @@ def test_candidate_generator():
         CandidateGenerator, QualityFilter, DiversitySampler,
         CandidateQuality, SampleStrategy
     )
-    from datetime import datetime
+    from datetime import datetime, timezone
     
     # Create generator with custom filters
     generator = CandidateGenerator(
@@ -139,7 +139,7 @@ def test_candidate_generator():
             "tags": ["meeting", "project"],
             "status": "active",
             "provenance": [{"source": "user"}],
-            "created_at": datetime.utcnow().isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
         },
         {
             "memory_id": "mem-2",
@@ -150,7 +150,7 @@ def test_candidate_generator():
             "tags": ["python", "programming"],
             "status": "active",
             "provenance": [{"source": "user"}],
-            "created_at": datetime.utcnow().isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
         },
         {
             "memory_id": "mem-3",
@@ -161,7 +161,7 @@ def test_candidate_generator():
             "tags": [],
             "status": "active",
             "provenance": [{"source": "unknown"}],
-            "created_at": datetime.utcnow().isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
         },
     ]
     

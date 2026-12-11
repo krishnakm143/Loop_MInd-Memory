@@ -8,7 +8,7 @@ Provides monitoring and observability features:
 
 import time
 import psutil
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.db.session import get_async_session
 from core.storage.cache import CacheStore
 from core.storage.vector import VectorStore
-from core.storage.graph import GraphStore
+from core.storage.graph import GraphStore, get_graph_store
 from api.config import settings
 import structlog
 
@@ -35,7 +35,7 @@ _metrics: Dict[str, Any] = {
     "memory_operations": {"create": 0, "read": 0, "update": 0, "delete": 0},
     "query_operations": 0,
     "errors": {"total": 0, "by_type": {}},
-    "started_at": datetime.utcnow().isoformat(),
+    "started_at": datetime.now(timezone.utc).isoformat(),
 }
 
 
@@ -82,14 +82,14 @@ async def check_postgres_health(session: AsyncSession) -> ServiceHealth:
             service="postgresql",
             status="healthy",
             latency_ms=latency,
-            last_check=datetime.utcnow(),
+            last_check=datetime.now(timezone.utc),
         )
     except Exception as e:
         return ServiceHealth(
             service="postgresql",
             status="unhealthy",
             details=str(e)[:100],
-            last_check=datetime.utcnow(),
+            last_check=datetime.now(timezone.utc),
         )
 
 
@@ -98,22 +98,21 @@ async def check_redis_health() -> ServiceHealth:
     start = time.time()
     try:
         cache = CacheStore()
-        # Simple ping
-        if hasattr(cache.client, 'ping'):
-            cache.client.ping()
+        if not await cache.health_check():
+            raise ConnectionError("Redis ping failed")
         latency = (time.time() - start) * 1000
         return ServiceHealth(
             service="redis",
             status="healthy",
             latency_ms=latency,
-            last_check=datetime.utcnow(),
+            last_check=datetime.now(timezone.utc),
         )
     except Exception as e:
         return ServiceHealth(
             service="redis",
             status="unhealthy",
             details=str(e)[:100],
-            last_check=datetime.utcnow(),
+            last_check=datetime.now(timezone.utc),
         )
 
 
@@ -122,21 +121,21 @@ async def check_qdrant_health() -> ServiceHealth:
     start = time.time()
     try:
         vector_store = VectorStore()
-        collections = vector_store.client.get_collections()
+        collections = await vector_store.client.get_collections()
         latency = (time.time() - start) * 1000
         return ServiceHealth(
             service="qdrant",
             status="healthy",
             latency_ms=latency,
             details=f"{len(collections.collections)} collections",
-            last_check=datetime.utcnow(),
+            last_check=datetime.now(timezone.utc),
         )
     except Exception as e:
         return ServiceHealth(
             service="qdrant",
             status="unhealthy",
             details=str(e)[:100],
-            last_check=datetime.utcnow(),
+            last_check=datetime.now(timezone.utc),
         )
 
 
@@ -144,22 +143,23 @@ async def check_neo4j_health() -> ServiceHealth:
     """Check Neo4j health."""
     start = time.time()
     try:
-        graph_store = GraphStore()
-        # Simple query to verify connection
-        result = await graph_store.execute_query("RETURN 1 as test")
+        graph_store = get_graph_store()
+        healthy, error = await graph_store.health_check()
+        if not healthy:
+            raise ConnectionError(error or "Neo4j health check failed")
         latency = (time.time() - start) * 1000
         return ServiceHealth(
             service="neo4j",
             status="healthy",
             latency_ms=latency,
-            last_check=datetime.utcnow(),
+            last_check=datetime.now(timezone.utc),
         )
     except Exception as e:
         return ServiceHealth(
             service="neo4j",
             status="unhealthy",
             details=str(e)[:100],
-            last_check=datetime.utcnow(),
+            last_check=datetime.now(timezone.utc),
         )
 
 
@@ -173,7 +173,7 @@ async def get_full_health(
         Health status of all components
     """
     start_time = datetime.fromisoformat(_metrics["started_at"])
-    uptime = (datetime.utcnow() - start_time).total_seconds()
+    uptime = (datetime.now(timezone.utc) - start_time).total_seconds()
     
     # Check all services
     services = []
@@ -213,7 +213,7 @@ async def get_full_health(
         services=services,
         uptime_seconds=uptime,
         version="1.0.0",
-        checked_at=datetime.utcnow(),
+        checked_at=datetime.now(timezone.utc),
     )
 
 
@@ -301,7 +301,7 @@ async def get_metrics() -> MetricsResponse:
     
     return MetricsResponse(
         metrics=metrics,
-        collected_at=datetime.utcnow(),
+        collected_at=datetime.now(timezone.utc),
     )
 
 
@@ -346,7 +346,7 @@ async def get_system_status(
         System status and key metrics
     """
     start_time = datetime.fromisoformat(_metrics["started_at"])
-    uptime = (datetime.utcnow() - start_time).total_seconds()
+    uptime = (datetime.now(timezone.utc) - start_time).total_seconds()
     
     # Get memory count
     try:
@@ -384,7 +384,7 @@ async def get_system_status(
         "request_count": _metrics["request_count"],
         "error_count": _metrics["errors"]["total"],
         "system_resources": system_resources,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 
