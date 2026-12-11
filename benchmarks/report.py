@@ -8,7 +8,7 @@ Generates comprehensive benchmark reports with:
 """
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 from dataclasses import dataclass
@@ -190,7 +190,7 @@ class BenchmarkReporter:
         lines = [
             "=" * 70,
             "LOOPMIND BENCHMARK REPORT",
-            f"Generated: {datetime.utcnow().isoformat()}",
+            f"Generated: {datetime.now(timezone.utc).isoformat()}",
             "=" * 70,
             "",
             "PERFORMANCE SUMMARY",
@@ -276,7 +276,7 @@ class BenchmarkReporter:
         targets = self.check_targets()
         
         return {
-            "generated_at": datetime.utcnow().isoformat(),
+            "generated_at": datetime.now(timezone.utc).isoformat(),
             "metrics": our_metrics,
             "targets": targets,
             "competitor_comparisons": [
@@ -302,7 +302,7 @@ class BenchmarkReporter:
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
         
-        timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         
         # Text summary
         summary_path = output_path / f"benchmark_report_{timestamp}.txt"

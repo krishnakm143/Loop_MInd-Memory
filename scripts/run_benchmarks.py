@@ -15,7 +15,7 @@ import asyncio
 import argparse
 import sys
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -74,7 +74,7 @@ async def main():
     config.output_dir = args.output_dir
     
     all_results = {}
-    start_time = datetime.utcnow()
+    start_time = datetime.now(timezone.utc)
     
     print("=" * 60)
     print("LOOPMIND BENCHMARK SUITE")
@@ -132,7 +132,7 @@ async def main():
         paths = reporter.save_report(args.output_dir)
         print(f"\nReports saved to: {args.output_dir}/")
         
-    end_time = datetime.utcnow()
+    end_time = datetime.now(timezone.utc)
     duration = (end_time - start_time).total_seconds()
     
     print("\n" + "=" * 60)

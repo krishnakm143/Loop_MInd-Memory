@@ -6,7 +6,7 @@ import sys
 import asyncio
 import time
 import statistics
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 OUTPUT_FILE = Path(__file__).parent.parent / "e2e_output.txt"
@@ -39,7 +39,7 @@ async def main():
     logger.log("=" * 70)
     logger.log("LOOPMIND E2E SMART TEST SUITE")
     logger.log(f"Python: {sys.version}")
-    logger.log(f"Started: {datetime.utcnow().isoformat()}")
+    logger.log(f"Started: {datetime.now(timezone.utc).isoformat()}")
     logger.log("=" * 70)
     
     # ===== TEST IMPORTS =====

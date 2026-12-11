@@ -10,7 +10,7 @@ import uuid
 import json
 import csv
 import io
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Response
 from fastapi.responses import StreamingResponse
@@ -144,7 +144,7 @@ async def process_export_job(
         # Store export data
         _export_jobs[job_id]["data"] = export_data
         _export_jobs[job_id]["status"] = "completed"
-        _export_jobs[job_id]["completed_at"] = datetime.utcnow().isoformat()
+        _export_jobs[job_id]["completed_at"] = datetime.now(timezone.utc).isoformat()
         _export_jobs[job_id]["download_url"] = f"/v1/export/download/{job_id}"
         
         logger.info(
@@ -191,7 +191,7 @@ async def create_export(
         "progress": 0.0,
         "total_records": estimated_count,
         "processed_records": 0,
-        "created_at": datetime.utcnow().isoformat(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "tenant_id": tenant_id,
         "data": None,
     }
@@ -395,7 +395,7 @@ async def import_memories(
                     existing.tags = record.get("tags", existing.tags)
                     existing.type = record.get("type", existing.type)
                     existing.version = existing.version + 1
-                    existing.updated_at = datetime.utcnow()
+                    existing.updated_at = datetime.now(timezone.utc)
                     imported += 1
                     continue
             
@@ -433,7 +433,7 @@ async def import_memories(
                     "source": "import",
                     "job_id": job_id,
                     "original_id": original_id,
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                     "imported_by": user_id,
                 }],
             )

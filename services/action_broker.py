@@ -17,7 +17,7 @@ import uuid
 import json
 import asyncio
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Type
 from enum import Enum
 from dataclasses import dataclass, field
@@ -119,7 +119,7 @@ class BaseConnector(ABC):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> ExecutionResult:
         """Create an execution result."""
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         result = ExecutionResult(
             execution_id=str(uuid.uuid4()),
             status=status,
@@ -166,7 +166,7 @@ class WebhookConnector(BaseConnector):
             - body: Request body (JSON)
             - query_params: URL query parameters
         """
-        start_time = datetime.utcnow()
+        start_time = datetime.now(timezone.utc)
         
         # Check domain allowlist
         if self.allowed_domains:
@@ -193,7 +193,7 @@ class WebhookConnector(BaseConnector):
                     params=query_params,
                 )
                 
-                end_time = datetime.utcnow()
+                end_time = datetime.now(timezone.utc)
                 duration = int((end_time - start_time).total_seconds() * 1000)
                 
                 # Try to parse JSON response
@@ -288,7 +288,7 @@ class GitHubConnector(BaseConnector):
                 error="GitHub token not configured",
             )
             
-        start_time = datetime.utcnow()
+        start_time = datetime.now(timezone.utc)
         action = parameters.get("action", "create_issue")
         
         headers = {
@@ -330,7 +330,7 @@ class GitHubConnector(BaseConnector):
                         error=f"Unknown action: {action}",
                     )
                 
-                end_time = datetime.utcnow()
+                end_time = datetime.now(timezone.utc)
                 duration = int((end_time - start_time).total_seconds() * 1000)
                 
                 response_data = response.json() if response.is_success else {"error": response.text}
@@ -412,7 +412,7 @@ class SlackConnector(BaseConnector):
                 error="Slack not configured (need webhook_url or bot_token)",
             )
             
-        start_time = datetime.utcnow()
+        start_time = datetime.now(timezone.utc)
         channel = target or self.default_channel
         
         payload = {
@@ -443,7 +443,7 @@ class SlackConnector(BaseConnector):
                         json=payload,
                     )
                 
-                end_time = datetime.utcnow()
+                end_time = datetime.now(timezone.utc)
                 duration = int((end_time - start_time).total_seconds() * 1000)
                 
                 try:
@@ -541,7 +541,7 @@ class EmailConnector(BaseConnector):
                 error="Email not configured (need SMTP or API credentials)",
             )
             
-        start_time = datetime.utcnow()
+        start_time = datetime.now(timezone.utc)
         recipients = [e.strip() for e in target.split(",")]
         
         # For demo purposes, we'll simulate email sending
@@ -561,7 +561,7 @@ class EmailConnector(BaseConnector):
             # Simulate email sending (replace with actual implementation)
             await asyncio.sleep(0.1)  # Simulate network delay
             
-            end_time = datetime.utcnow()
+            end_time = datetime.now(timezone.utc)
             duration = int((end_time - start_time).total_seconds() * 1000)
             
             result = ExecutionResult(
@@ -623,7 +623,7 @@ class MemoryConnector(BaseConnector):
             - content: Memory content (for create/update)
             - merge_with: Memory ID to merge with
         """
-        start_time = datetime.utcnow()
+        start_time = datetime.now(timezone.utc)
         action = parameters.get("action", "create")
         
         try:
@@ -636,7 +636,7 @@ class MemoryConnector(BaseConnector):
                 "success": True,
             }
             
-            end_time = datetime.utcnow()
+            end_time = datetime.now(timezone.utc)
             duration = int((end_time - start_time).total_seconds() * 1000)
             
             result = ExecutionResult(

@@ -14,7 +14,7 @@ import os
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 async def test_extractor():
@@ -140,7 +140,7 @@ async def test_smart_updater():
     # Test recency calculation
     print("\n  Recency Score Tests:")
     from datetime import timedelta
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     
     for days in [0, 7, 30, 90, 180, 365]:
         created = now - timedelta(days=days)
@@ -302,7 +302,7 @@ async def main():
     """Run all Phase 2 tests."""
     print("=" * 60)
     print("Phase 2: HSG Core Implementation Tests")
-    print(f"Time: {datetime.utcnow().isoformat()}")
+    print(f"Time: {datetime.now(timezone.utc).isoformat()}")
     print("=" * 60)
     
     results = []
