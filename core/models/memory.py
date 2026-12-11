@@ -49,7 +49,7 @@ class Memory(Base):
 
     # Metadata
     tags: Mapped[List[str]] = mapped_column(
-        JSON, nullable=True, default=list, comment="Tags for categorization"
+        JSONB, nullable=True, default=list, comment="Tags for categorization"
     )
     importance: Mapped[float] = mapped_column(
         Float, default=0.5, nullable=False, comment="Importance score 0.0-1.0"
