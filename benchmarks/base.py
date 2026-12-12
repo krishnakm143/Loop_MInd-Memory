@@ -12,7 +12,7 @@ import time
 import statistics
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Callable, Awaitable
 from enum import Enum
 import json
@@ -283,7 +283,7 @@ class BenchmarkRunner(ABC):
         Returns:
             BenchmarkResult with statistics
         """
-        started_at = datetime.utcnow()
+        started_at = datetime.now(timezone.utc)
         self.status = BenchmarkStatus.RUNNING
         self.latency_samples = []
         self.errors = []
@@ -332,7 +332,7 @@ class BenchmarkRunner(ABC):
             await self.teardown()
             
             self.status = BenchmarkStatus.COMPLETED
-            completed_at = datetime.utcnow()
+            completed_at = datetime.now(timezone.utc)
             
             result = BenchmarkResult(
                 benchmark_name=self.name,
@@ -366,7 +366,7 @@ class BenchmarkRunner(ABC):
                 benchmark_name=self.name,
                 status=self.status,
                 started_at=started_at,
-                completed_at=datetime.utcnow(),
+                completed_at=datetime.now(timezone.utc),
                 duration_seconds=0,
                 error=str(e),
             )
@@ -400,7 +400,7 @@ class ConcurrentBenchmarkRunner(BenchmarkRunner):
         Returns:
             BenchmarkResult with statistics
         """
-        started_at = datetime.utcnow()
+        started_at = datetime.now(timezone.utc)
         self.status = BenchmarkStatus.RUNNING
         self.latency_samples = []
         self.errors = []
@@ -474,7 +474,7 @@ class ConcurrentBenchmarkRunner(BenchmarkRunner):
                 benchmark_name=self.name,
                 status=self.status,
                 started_at=started_at,
-                completed_at=datetime.utcnow(),
+                completed_at=datetime.now(timezone.utc),
                 duration_seconds=duration_seconds,
                 latency=latency_stats,
                 throughput=throughput_stats,
@@ -499,7 +499,7 @@ class ConcurrentBenchmarkRunner(BenchmarkRunner):
                 benchmark_name=self.name,
                 status=self.status,
                 started_at=started_at,
-                completed_at=datetime.utcnow(),
+                completed_at=datetime.now(timezone.utc),
                 duration_seconds=0,
                 error=str(e),
             )

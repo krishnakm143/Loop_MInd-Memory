@@ -7,7 +7,7 @@ Provides version history and rollback capabilities:
 """
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -74,7 +74,7 @@ def save_version(memory: Memory, modified_by: str, change_reason: str = None):
         "importance": memory.importance,
         "trust_score": memory.trust_score,
         "status": memory.status,
-        "created_at": datetime.utcnow().isoformat(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "modified_by": modified_by,
         "change_reason": change_reason,
     }
@@ -137,7 +137,7 @@ async def get_memory_history(
             "importance": memory.importance,
             "trust_score": memory.trust_score,
             "status": memory.status,
-            "created_at": memory.created_at.isoformat() if memory.created_at else datetime.utcnow().isoformat(),
+            "created_at": memory.created_at.isoformat() if memory.created_at else datetime.now(timezone.utc).isoformat(),
             "modified_by": memory.user_id,
             "change_reason": "Initial creation",
         }]
@@ -218,7 +218,7 @@ async def get_memory_version(
                 importance=memory.importance,
                 trust_score=memory.trust_score,
                 status=memory.status,
-                created_at=memory.created_at or datetime.utcnow(),
+                created_at=memory.created_at or datetime.now(timezone.utc),
                 modified_by=memory.user_id,
             )
         
@@ -301,7 +301,7 @@ async def revert_memory_version(
     memory.importance = version_data["importance"]
     memory.trust_score = version_data["trust_score"]
     memory.version = current_version + 1
-    memory.updated_at = datetime.utcnow()
+    memory.updated_at = datetime.now(timezone.utc)
     
     # Add revert to provenance
     provenance = memory.provenance or []
@@ -310,7 +310,7 @@ async def revert_memory_version(
         "from_version": current_version,
         "to_version": version,
         "reverted_by": user_id,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     })
     memory.provenance = provenance
     

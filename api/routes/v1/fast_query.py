@@ -50,7 +50,7 @@ class FastQueryResponse(BaseModel):
 
 class BatchQueryRequest(BaseModel):
     """Batch query request model."""
-    queries: List[str] = Field(..., min_items=1, max_items=100)
+    queries: List[str] = Field(..., min_length=1, max_length=100)
     k: int = Field(default=10, ge=1, le=100)
 
 

@@ -157,9 +157,9 @@ class ScalabilityBenchmark(BenchmarkRunner):
         Returns:
             BenchmarkResult with scale metrics
         """
-        from datetime import datetime
+        from datetime import datetime, timezone
         
-        started_at = datetime.utcnow()
+        started_at = datetime.now(timezone.utc)
         initial_memory = get_memory_usage_mb()
         
         await self.setup()
@@ -208,7 +208,7 @@ class ScalabilityBenchmark(BenchmarkRunner):
             benchmark_name=self.name,
             status="completed",
             started_at=started_at,
-            completed_at=datetime.utcnow(),
+            completed_at=datetime.now(timezone.utc),
             duration_seconds=index_time + query_duration,
             latency=latency_stats,
             throughput=ThroughputStats.calculate(

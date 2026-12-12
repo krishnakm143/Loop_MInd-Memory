@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from sqlalchemy import String, Float, Integer, DateTime, Text, Index, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
-from sqlalchemy.dialects.postgresql import UUID, JSONB
+from core.models.types import JSONB, UUID
 import uuid
 
 from core.models.memory import Base

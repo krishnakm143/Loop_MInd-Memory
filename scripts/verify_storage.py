@@ -109,7 +109,7 @@ async def verify_postgresql():
     return result
 
 
-def verify_redis_queue():
+async def verify_redis_queue():
     """Verify Redis queue."""
     print("\n" + "=" * 70)
     print("Redis Queue Verification")
@@ -119,14 +119,14 @@ def verify_redis_queue():
         queue = JobQueue()
         
         # Health check
-        if queue.health_check():
+        if await queue.health_check():
             print("   [OK] Redis connection is healthy")
         else:
             print("   [ERROR] Redis connection failed")
             return False
         
         # Queue length
-        queue_length = queue.get_queue_length()
+        queue_length = await queue.get_queue_length()
         print(f"   [OK] Queue length: {queue_length} jobs")
         
         if queue_length > 0:
@@ -155,7 +155,7 @@ async def main():
     pg_ok = await verify_postgresql()
     
     # Verify Redis
-    redis_ok = verify_redis_queue()
+    redis_ok = await verify_redis_queue()
     
     # Summary
     print("\n" + "=" * 70)

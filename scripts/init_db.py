@@ -17,7 +17,7 @@ logger = structlog.get_logger()
 
 async def main():
     """Initialize database."""
-    logger.info("Initializing database", database_url=settings.database_url)
+    logger.info("Initializing database")  # never log the URL: it holds the password
     try:
         await init_db()
         logger.info("Database initialized successfully")

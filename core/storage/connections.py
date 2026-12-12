@@ -19,12 +19,15 @@ Performance target: <100ms query latency via connection reuse.
 import asyncio
 import structlog
 from typing import Optional, Dict, Any
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 
 from core.storage.cache import CacheStore
-from core.storage.graph import GraphStore
-from core.storage.vector import VectorStore
+from sqlalchemy import text
+
+from core.storage.graph import GraphStore, close_graph_store, get_graph_store
+from core.storage.redis_client import close_redis
+from core.storage.vector import VectorStore, close_qdrant
 from core.db.session import engine, AsyncSessionLocal
 
 logger = structlog.get_logger(__name__)
@@ -95,7 +98,7 @@ class ConnectionPoolManager:
         # PostgreSQL - already pooled via SQLAlchemy
         try:
             async with AsyncSessionLocal() as session:
-                await session.execute("SELECT 1")
+                await session.execute(text("SELECT 1"))
             results["postgresql"] = True
             self.stats.postgresql_healthy = True
             logger.info("PostgreSQL connection warmed up")
@@ -107,7 +110,6 @@ class ConnectionPoolManager:
         # Redis
         try:
             self.cache = CacheStore()
-            await self.cache.connect()
             if await self.cache.health_check():
                 results["redis"] = True
                 self.stats.redis_healthy = True
@@ -122,8 +124,9 @@ class ConnectionPoolManager:
         
         # Neo4j
         try:
-            self.graph = GraphStore()
-            if await self.graph.health_check():
+            self.graph = get_graph_store()
+            healthy, _error = await self.graph.health_check()
+            if healthy:
                 results["neo4j"] = True
                 self.stats.neo4j_healthy = True
                 logger.info("Neo4j connection warmed up")
@@ -138,8 +141,7 @@ class ConnectionPoolManager:
         # Qdrant
         try:
             self.vector = VectorStore()
-            # Simple health check - list collections
-            collections = self.vector.client.get_collections()
+            collections = await self.vector.client.get_collections()
             results["qdrant"] = True
             self.stats.qdrant_healthy = True
             logger.info(
@@ -151,7 +153,7 @@ class ConnectionPoolManager:
             self.stats.qdrant_healthy = False
             logger.error("Qdrant warmup failed", error=str(e))
         
-        self.stats.last_health_check = datetime.utcnow()
+        self.stats.last_health_check = datetime.now(timezone.utc)
         
         healthy_count = sum(1 for v in results.values() if v)
         logger.info(
@@ -201,7 +203,7 @@ class ConnectionPoolManager:
         # PostgreSQL
         try:
             async with AsyncSessionLocal() as session:
-                await session.execute("SELECT 1")
+                await session.execute(text("SELECT 1"))
             self.stats.postgresql_healthy = True
         except Exception as e:
             self.stats.postgresql_healthy = False
@@ -217,9 +219,6 @@ class ConnectionPoolManager:
                     self.stats.redis_healthy = True
                 else:
                     self.stats.redis_healthy = False
-                    # Try to reconnect
-                    await self.cache.disconnect()
-                    await self.cache.connect()
             except Exception as e:
                 self.stats.redis_healthy = False
                 self.stats.health_check_failures["redis"] = (
@@ -230,7 +229,8 @@ class ConnectionPoolManager:
         # Neo4j
         if self.graph:
             try:
-                if await self.graph.health_check():
+                healthy, _error = await self.graph.health_check()
+                if healthy:
                     self.stats.neo4j_healthy = True
                 else:
                     self.stats.neo4j_healthy = False
@@ -244,7 +244,7 @@ class ConnectionPoolManager:
         # Qdrant
         if self.vector:
             try:
-                self.vector.client.get_collections()
+                await self.vector.client.get_collections()
                 self.stats.qdrant_healthy = True
             except Exception as e:
                 self.stats.qdrant_healthy = False
@@ -253,7 +253,7 @@ class ConnectionPoolManager:
                 )
                 logger.warning("Qdrant health check failed", error=str(e))
         
-        self.stats.last_health_check = datetime.utcnow()
+        self.stats.last_health_check = datetime.now(timezone.utc)
     
     def get_cache(self) -> CacheStore:
         """Get the Redis cache store."""
@@ -264,7 +264,7 @@ class ConnectionPoolManager:
     def get_graph(self) -> GraphStore:
         """Get the Neo4j graph store."""
         if not self.graph:
-            self.graph = GraphStore()
+            self.graph = get_graph_store()
         return self.graph
     
     def get_vector(self) -> VectorStore:
@@ -283,17 +283,15 @@ class ConnectionPoolManager:
         
         await self.stop_health_checks()
         
-        # Close Redis
-        if self.cache:
-            await self.cache.disconnect()
-            logger.info("Redis connection closed")
-        
-        # Close Neo4j
-        if self.graph:
-            await self.graph.close()
-            logger.info("Neo4j connection closed")
-        
-        # Qdrant client doesn't need explicit close
+        await close_redis()
+        logger.info("Redis connection pool closed")
+
+        await close_graph_store()
+        self.graph = None
+        logger.info("Neo4j driver closed")
+
+        await close_qdrant()
+        self.vector = None
         
         # PostgreSQL engine close is handled separately
         await engine.dispose()

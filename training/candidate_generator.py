@@ -12,7 +12,7 @@ Features:
 
 import uuid
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
@@ -393,7 +393,7 @@ class CandidateGenerator:
             quality=quality,
             trust_score=memory.get("trust_score", 0.5),
             importance=memory.get("importance", 0.5),
-            created_at=datetime.fromisoformat(memory["created_at"]) if isinstance(memory.get("created_at"), str) else memory.get("created_at", datetime.utcnow()),
+            created_at=datetime.fromisoformat(memory["created_at"]) if isinstance(memory.get("created_at"), str) else memory.get("created_at", datetime.now(timezone.utc)),
             metadata={
                 "tags": memory.get("tags", []),
                 "user_id": memory.get("user_id", ""),

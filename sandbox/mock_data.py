@@ -8,7 +8,7 @@ Generates realistic test data for memory system testing:
 
 import uuid
 import random
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional
 
 
@@ -325,7 +325,7 @@ class MockDataGenerator:
     def _random_date(self) -> str:
         """Generate random date within last year."""
         days_ago = random.randint(1, 365)
-        date = datetime.utcnow() - timedelta(days=days_ago)
+        date = datetime.now(timezone.utc) - timedelta(days=days_ago)
         return date.isoformat()
     
     def _random_date_string(self) -> str:

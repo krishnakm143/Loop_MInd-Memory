@@ -64,6 +64,14 @@ SYNONYMS = {
 }
 
 
+@lru_cache(maxsize=10000)
+def _tokenize(text: str) -> Tuple[str, ...]:
+    """Tokenize and normalize text (module-level cache: no per-instance leak)."""
+    words = re.findall(r'[a-z0-9]+', text.lower())
+    # Filter stop words and short words
+    return tuple(w for w in words if w not in STOP_WORDS and len(w) > 1)
+
+
 class FastEmbeddingGenerator:
     """
     Generates synthetic embeddings in <1ms using locality-sensitive hashing.
@@ -92,14 +100,9 @@ class FastEmbeddingGenerator:
             h = ((h >> 13) ^ h) & 0xFFFFFFFF
         return h
     
-    @lru_cache(maxsize=10000)
     def _tokenize(self, text: str) -> Tuple[str, ...]:
         """Tokenize and normalize text."""
-        # Lowercase and extract words
-        words = re.findall(r'[a-z0-9]+', text.lower())
-        # Filter stop words and short words
-        tokens = [w for w in words if w not in STOP_WORDS and len(w) > 1]
-        return tuple(tokens)
+        return _tokenize(text)
     
     def _expand_with_synonyms(self, tokens: List[str]) -> Set[str]:
         """Expand tokens with synonyms for better semantic coverage."""

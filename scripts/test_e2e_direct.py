@@ -14,7 +14,7 @@ import asyncio
 import sys
 import time
 import statistics
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -26,7 +26,7 @@ def log(msg: str):
 
 log("=" * 70)
 log("LOOPMIND DIRECT E2E TEST SUITE")
-log(f"Started: {datetime.utcnow().isoformat()}")
+log(f"Started: {datetime.now(timezone.utc).isoformat()}")
 log("=" * 70)
 
 # Track results
@@ -248,7 +248,7 @@ async def test_dynamics():
         # Mock memory with old access
         mock_memory = {
             "strength": 1.0,
-            "last_accessed": datetime.utcnow() - timedelta(days=30),
+            "last_accessed": datetime.now(timezone.utc) - timedelta(days=30),
             "sector": "episodic",
             "access_count": 5,
         }
@@ -290,7 +290,7 @@ async def test_performance_stress():
     # Rapid-fire extraction + classification
     stress_latencies = []
     texts = [
-        f"Test memory {i}: Meeting about project alpha with John on {datetime.utcnow().date()}"
+        f"Test memory {i}: Meeting about project alpha with John on {datetime.now(timezone.utc).date()}"
         for i in range(20)
     ]
     

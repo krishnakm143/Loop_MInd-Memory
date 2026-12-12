@@ -19,7 +19,7 @@ import math
 import asyncio
 import time
 from typing import List, Dict, Any, Optional, Set, Tuple
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 import structlog
 
@@ -181,11 +181,15 @@ class HybridRetriever:
         # Add custom filters
         if filters:
             for key, value in filters.items():
-                if key in ["tags", "user_id", "status"]:
-                    search_filter["must"].append({
-                        "key": key,
-                        "match": {"value": value}
-                    })
+                if key not in ("tags", "user_id"):
+                    continue  # only payload fields we index; ignore anything else
+                if isinstance(value, (list, tuple, set)):
+                    match = {"any": [str(v) for v in value]}
+                elif isinstance(value, (str, int, bool)):
+                    match = {"value": value}
+                else:
+                    continue
+                search_filter["must"].append({"key": key, "match": match})
         
         try:
             results = await self.vector_store.search(
@@ -291,6 +295,7 @@ class HybridRetriever:
         memory_id: str,
         hops: int,
         limit: int,
+        tenant_id: Optional[str] = None,
     ) -> List[Tuple[str, float, str, str]]:
         """Expand a single node via graph (helper for parallel expansion).
         
@@ -308,6 +313,7 @@ class HybridRetriever:
                 rel_types=["RELATED_TO", "COACTIVATES_WITH"],
                 hops=hops,
                 limit=limit,
+                tenant_id=tenant_id,
             )
             
             results = []
@@ -335,6 +341,7 @@ class HybridRetriever:
         candidates: List[RetrievalCandidate],
         hops: int = DEFAULT_GRAPH_HOPS,
         max_expansion: int = 50,
+        tenant_id: Optional[str] = None,
     ) -> List[RetrievalCandidate]:
         """Step 5: Expand candidates via graph neighbors (PARALLEL).
         
@@ -346,9 +353,10 @@ class HybridRetriever:
         Returns:
             Expanded candidate list
         """
-        if not candidates:
+        if not candidates or hops <= 0:
+            # hops=0 means "no expansion" (previously fell through to the 2-hop query)
             return candidates
-        
+
         # Get memory IDs from top candidates (expand from top 20)
         top_ids = [c.memory_id for c in candidates[:20]]
         seen_ids = {c.memory_id for c in candidates}
@@ -359,6 +367,7 @@ class HybridRetriever:
                 memory_id=memory_id,
                 hops=hops,
                 limit=10,
+                tenant_id=tenant_id,
             )
             for memory_id in top_ids
         ]
@@ -522,14 +531,16 @@ class HybridRetriever:
         try:
             if isinstance(created_at_str, str):
                 created_at = datetime.fromisoformat(created_at_str.replace("Z", "+00:00"))
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
             else:
                 created_at = created_at_str
             
-            now = datetime.utcnow()
+            now = datetime.now(timezone.utc)
             
-            # Handle timezone
-            if hasattr(created_at, 'tzinfo') and created_at.tzinfo is not None:
-                created_at = created_at.replace(tzinfo=None)
+            # Normalise to aware UTC (naive values are treated as UTC)
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
             
             days_since = (now - created_at).days
             
@@ -646,8 +657,8 @@ async def hybrid_retrieve(
             "sectors_searched": [],
         }
     
-    # Build filters
-    search_filters = filters or {}
+    # Build filters (copy: never mutate the caller's dict)
+    search_filters = dict(filters or {})
     if user_id:
         search_filters["user_id"] = user_id
     
@@ -670,6 +681,7 @@ async def hybrid_retrieve(
     candidates = await retriever.expand_via_graph(
         candidates,
         hops=graph_hops,
+        tenant_id=tenant_id,
     )
     
     metrics.graph_expand_time_ms = (time.perf_counter() - graph_start) * 1000
@@ -692,8 +704,11 @@ async def hybrid_retrieve(
     # Update coactivation for top results (fire and forget - don't wait)
     if len(results) >= 2:
         result_ids = [r["memory_id"] for r in results[:5]]
-        # Don't await - run in background to not block response
-        asyncio.create_task(_safe_update_coactivation(result_ids))
+        # Don't await - run in background to not block response. Keep a strong
+        # reference so the task is not garbage-collected mid-flight.
+        task = asyncio.create_task(_safe_update_coactivation(result_ids))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
     
     metrics.total_time_ms = (time.perf_counter() - start_time) * 1000
     
@@ -726,6 +741,9 @@ async def hybrid_retrieve(
         }
     
     return response
+
+
+_background_tasks: Set[asyncio.Task] = set()
 
 
 async def _safe_update_coactivation(memory_ids: List[str]):

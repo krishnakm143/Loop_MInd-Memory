@@ -11,7 +11,7 @@ import asyncio
 import sys
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 from pathlib import Path
 
@@ -167,7 +167,7 @@ class InteractiveSandbox:
                 "tenant_id": self.tenant_id,
                 "user_id": self.user_id,
                 "source": source,
-                "created_at": datetime.utcnow().isoformat(),
+                "created_at": datetime.now(timezone.utc).isoformat(),
             }
         }
         
@@ -279,7 +279,7 @@ class InteractiveSandbox:
         print(f"{'='*50}")
         
         from datetime import timedelta
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         
         results = []
         for d in days:

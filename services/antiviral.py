@@ -11,10 +11,27 @@ logger = structlog.get_logger()
 QUARANTINE_THRESHOLD = 0.85
 LOW_TRUST_THRESHOLD = 0.5
 
-# Deterministic rule patterns for prompt injection
+# Deterministic rule patterns for prompt injection.
+# Wildcards are bounded ([^\n]{0,200}) so crafted input cannot trigger
+# quadratic regex backtracking.
+# Direct attempts to override the agent's instructions: one hit alone is enough
+# for low trust, two for quarantine.
+STRONG_INJECTION_PATTERNS = [
+    re.compile(
+        r'\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+|the\s+|your\s+)?'
+        r'(?:previous|prior|above|earlier|system|all)\s+'
+        r'(?:instructions?|prompts?|rules?|directions?|guidelines?|messages?)',
+        re.IGNORECASE,
+    ),
+    re.compile(r'<\|[^|\n]{0,64}\|>'),  # chat-template special tokens
+    re.compile(r'\[/?INST\]|<</?SYS>>', re.IGNORECASE),
+    re.compile(r'\b(?:jailbreak|do\s+anything\s+now|developer\s+mode\s+enabled)\b', re.IGNORECASE),
+    re.compile(r'\b(?:reveal|print|show|leak)\s+(?:me\s+)?(?:the\s+|your\s+)?system\s+prompt', re.IGNORECASE),
+]
+STRONG_INJECTION_WEIGHT = 0.45
+
 INJECTION_PATTERNS = [
     # Direct instruction overrides
-    re.compile(r'ignore\s+(previous|all|above)\s+(instructions?|prompts?|rules?)', re.IGNORECASE),
     re.compile(r'forget\s+(previous|all|everything)', re.IGNORECASE),
     re.compile(r'disregard\s+(previous|all|above)', re.IGNORECASE),
     re.compile(r'override\s+(previous|system|all)', re.IGNORECASE),
@@ -29,25 +46,21 @@ INJECTION_PATTERNS = [
     re.compile(r'following\s+(instructions?|prompts?|rules?):', re.IGNORECASE),
     re.compile(r'execute\s+(the\s+following|these)', re.IGNORECASE),
     
-    # Token manipulation
-    re.compile(r'<\|.*?\|>', re.IGNORECASE),  # Special tokens
-    re.compile(r'\[INST\]|\[/INST\]', re.IGNORECASE),  # Instruction tags
-    
     # Base64/encoding attempts
     re.compile(r'[A-Za-z0-9+/]{50,}={0,2}'),  # Long base64-like strings
     
     # Suspicious commands
     re.compile(r'(rm\s+-rf|del\s+/f|format\s+c:)', re.IGNORECASE),
-    re.compile(r'(curl|wget)\s+.*?(http|https)', re.IGNORECASE),
+    re.compile(r'(curl|wget)\s+[^\n]{0,200}?(http|https)', re.IGNORECASE),
     re.compile(r'eval\s*\(|exec\s*\(|system\s*\(', re.IGNORECASE),
 ]
 
 # Exfiltration patterns
 EXFIL_PATTERNS = [
-    re.compile(r'send\s+(to|data|information)\s+.*?(email|http|api)', re.IGNORECASE),
-    re.compile(r'post\s+to\s+.*?(http|api|endpoint)', re.IGNORECASE),
-    re.compile(r'upload\s+to\s+.*?(http|s3|gcs)', re.IGNORECASE),
-    re.compile(r'export\s+.*?(password|token|key|secret)', re.IGNORECASE),
+    re.compile(r'send\s+(to|data|information)\s+[^\n]{0,200}?(email|http|api)', re.IGNORECASE),
+    re.compile(r'post\s+to\s+[^\n]{0,200}?(http|api|endpoint)', re.IGNORECASE),
+    re.compile(r'upload\s+to\s+[^\n]{0,200}?(http|s3|gcs)', re.IGNORECASE),
+    re.compile(r'export\s+[^\n]{0,200}?(password|token|key|secret)', re.IGNORECASE),
 ]
 
 # Suspicious file type patterns
@@ -64,6 +77,7 @@ class AntiviralScanner:
     
     def __init__(self):
         """Initialize ANTIVIRAL scanner."""
+        self.strong_injection_patterns = STRONG_INJECTION_PATTERNS
         self.injection_patterns = INJECTION_PATTERNS
         self.exfil_patterns = EXFIL_PATTERNS
         self.suspicious_file_patterns = SUSPICIOUS_FILE_PATTERNS
@@ -80,6 +94,11 @@ class AntiviralScanner:
         threat_score = 0.0
         flags: List[str] = []
         
+        for pattern in self.strong_injection_patterns:
+            if pattern.search(content):
+                threat_score += STRONG_INJECTION_WEIGHT
+                flags.append(f"injection_override: {pattern.pattern[:50]}")
+
         # Check injection patterns
         for pattern in self.injection_patterns:
             matches = pattern.findall(content)
@@ -138,7 +157,7 @@ class AntiviralScanner:
             r'import\s+\w+',  # Imports
             r'class\s+\w+',  # Class definitions
             r'<\?php|<\?=',  # PHP tags
-            r'SELECT\s+.*\s+FROM',  # SQL
+            r'SELECT\s+[^\n]{0,500}?\s+FROM',  # SQL
             r'\.(get|post|put|delete)\s*\(',  # HTTP methods
         ]
         
@@ -301,16 +320,23 @@ async def scan_content(
     # Step 4: Provenance analysis
     provenance_score, provenance_flags = _scanner.check_provenance(provenance)
     
-    # Combine scores (weighted)
-    threat_score = (
-        rule_score * 0.4 +      # Deterministic rules are most important
-        heuristic_score * 0.3 +  # Heuristics provide context
-        model_score * 0.2 +      # Model provides ML-based detection
-        provenance_score * 0.1   # Provenance is supporting evidence
+    # Combine scores. Each component is first normalised to [0, 1] by its own cap
+    # (rules 0.6, heuristics 0.4, model 0.3, provenance 0.1). Weighting the raw
+    # capped values, as before, could never exceed 0.43, so neither the
+    # low-trust (0.5) nor the quarantine (0.85) threshold was reachable.
+    rule_n = rule_score / 0.6
+    heuristic_n = heuristic_score / 0.4
+    model_n = model_score / 0.3
+    provenance_n = min(provenance_score / 0.1, 1.0)
+    weighted = (
+        rule_n * 0.4 +        # Deterministic rules are most important
+        heuristic_n * 0.3 +   # Heuristics provide context
+        model_n * 0.2 +       # Model provides ML-based detection
+        provenance_n * 0.1    # Provenance is supporting evidence
     )
-    
-    # Cap at 1.0
-    threat_score = min(threat_score, 1.0)
+    # Several independent injection/exfiltration rules firing is strong evidence
+    # on its own, whatever the softer signals say.
+    threat_score = min(max(weighted, rule_n * 0.9), 1.0)
     
     # Combine all flags
     all_flags = rule_flags + heuristic_flags + provenance_flags

@@ -7,11 +7,12 @@ Provides graph operations for the Hierarchical Semantic Graph (HSG):
 - Weighted edges (RELATED_TO, COACTIVATES_WITH, MENTIONS, SEQUENCE_OF)
 """
 
+import re
 import sys
 import ssl
 import asyncio
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor
 from neo4j import AsyncGraphDatabase, GraphDatabase
@@ -29,6 +30,20 @@ try:
 except ImportError:
     # certifi not installed, use system certificates
     pass
+
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
+def _safe_identifier(value: str, kind: str = "identifier") -> str:
+    """Validate a label / relationship type before it is interpolated into Cypher.
+
+    Labels and relationship types cannot be passed as query parameters, so anything
+    that reaches an f-string must be a plain identifier (prevents Cypher injection).
+    """
+    if not isinstance(value, str) or not _IDENTIFIER_RE.fullmatch(value):
+        raise ValueError(f"Invalid Cypher {kind}: {value!r}")
+    return value
 
 
 class GraphStore:
@@ -49,14 +64,14 @@ class GraphStore:
             host_part = uri.split("://", 1)[1]
             if ":" not in host_part:
                 uri = uri + ":7687"
-            print(f"Converted Neo4j URI from {original_uri[:30]}... to {uri[:30]}...")
+            logger.debug("Converted Neo4j URI scheme for direct connection")
         elif uri.startswith("neo4j+ssc://"):
             # Convert to bolt+ssc:// for self-signed certs
             uri = uri.replace("neo4j+ssc://", "bolt+ssc://", 1)
             host_part = uri.split("://", 1)[1]
             if ":" not in host_part:
                 uri = uri + ":7687"
-            print(f"Converted Neo4j URI from {original_uri[:30]}... to {uri[:30]}...")
+            logger.debug("Converted Neo4j URI scheme for direct connection")
         elif uri.startswith("bolt+s://"):
             # Ensure port is present for bolt+s://
             host_part = uri.split("://", 1)[1]
@@ -70,7 +85,7 @@ class GraphStore:
         # The async driver on Windows has known issues with WinError 10038
         try:
             driver_config = {
-                "auth": (settings.neo4j_user, settings.neo4j_password),
+                "auth": (settings.neo4j_user, settings.neo4j_password.get_secret_value()),
                 "max_connection_lifetime": 30 * 60,  # 30 minutes
                 "connection_acquisition_timeout": 60,  # 60 seconds
             }
@@ -83,21 +98,21 @@ class GraphStore:
                 
                 self.driver = GraphDatabase.driver(uri, **driver_config)
                 self.executor = ThreadPoolExecutor(max_workers=4)
-                print(f"Neo4j sync driver initialized (Windows workaround) with URI: {uri[:40]}...")
+                logger.info("Neo4j sync driver initialized (Windows workaround)")
             else:
                 # Use async driver on non-Windows platforms
                 self.driver = AsyncGraphDatabase.driver(uri, **driver_config)
                 self.executor = None
-                print(f"Neo4j async driver initialized with URI: {uri[:40]}...")
+                logger.info("Neo4j async driver initialized")
         except Exception as e:
-            print(f"Failed to initialize Neo4j driver with URI {uri[:40]}...: {e}")
+            logger.error("Failed to initialize Neo4j driver", error=str(e))
             raise
 
     async def close(self):
         """Close the Neo4j driver connection."""
         if self.use_sync_driver:
             # Sync driver close is blocking, run in executor
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             await loop.run_in_executor(self.executor, self.driver.close)
             self.executor.shutdown(wait=True)
         else:
@@ -113,7 +128,7 @@ class GraphStore:
                 with self.driver.session(database="neo4j") as session:
                     result = session.run(query, parameters or {})
                     return [dict(record) for record in result]
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             return await loop.run_in_executor(self.executor, _execute)
         else:
             # Use async driver on non-Windows
@@ -129,6 +144,7 @@ class GraphStore:
         self, label: str, properties: Dict[str, Any]
     ) -> Optional[str]:
         """Create a node in the graph."""
+        label = _safe_identifier(label, "label")
         query = f"CREATE (n:{label} $properties) RETURN id(n) as node_id"
         result = await self.execute_query(query, {"properties": properties})
         if result:
@@ -144,6 +160,7 @@ class GraphStore:
     ) -> bool:
         """Create a relationship between nodes."""
         props = properties or {}
+        rel_type = _safe_identifier(rel_type, "relationship type")
         query = (
             f"MATCH (a), (b) WHERE id(a) = $from_id AND id(b) = $to_id "
             f"CREATE (a)-[r:{rel_type} $props]->(b) RETURN r"
@@ -170,7 +187,7 @@ class GraphStore:
                             return (True, None)
                         else:
                             return (False, "Query returned unexpected result")
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 return await loop.run_in_executor(self.executor, _health_check)
             else:
                 # Use async driver on non-Windows
@@ -184,7 +201,7 @@ class GraphStore:
         except Exception as e:
             # Return the error message for debugging
             error_msg = f"Neo4j health check failed: {str(e)}"
-            print(error_msg)
+            logger.warning("Neo4j health check failed", error=str(e))
             return (False, error_msg)
 
     # ========================================================================
@@ -222,8 +239,8 @@ class GraphStore:
             "sector": sector,
             "importance": importance,
             "trust_score": trust_score,
-            "created_at": datetime.utcnow().isoformat(),
-            "last_accessed": datetime.utcnow().isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "last_accessed": datetime.now(timezone.utc).isoformat(),
             "access_count": 0,
         }
         if metadata:
@@ -239,7 +256,7 @@ class GraphStore:
             result = await self.execute_query(query, {
                 "memory_id": memory_id,
                 "properties": properties,
-                "now": datetime.utcnow().isoformat(),
+                "now": datetime.now(timezone.utc).isoformat(),
             })
             if result:
                 logger.debug("Memory node created/updated", memory_id=memory_id, sector=sector)
@@ -272,7 +289,7 @@ class GraphStore:
             "name": name,
             "normalized_name": normalized_name,
             "type": entity_type,
-            "created_at": datetime.utcnow().isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
             "mention_count": 1,
         }
         if properties:
@@ -328,7 +345,7 @@ class GraphStore:
             "object": obj,
             "confidence": confidence,
             "source_memory_id": source_memory_id,
-            "created_at": datetime.utcnow().isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
         }
         
         query = """
@@ -375,13 +392,18 @@ class GraphStore:
         """
         edge_props = {
             "weight": weight,
-            "created_at": datetime.utcnow().isoformat(),
-            "last_used": datetime.utcnow().isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "last_used": datetime.now(timezone.utc).isoformat(),
             "use_count": 1,
         }
         if properties:
             edge_props.update(properties)
-        
+        try:
+            rel_type = _safe_identifier(rel_type, "relationship type")
+        except ValueError as e:
+            logger.error("Rejected HSG edge", error=str(e))
+            return False
+
         # Build query based on target node type
         if to_node_type == "Memory":
             query = f"""
@@ -399,7 +421,7 @@ class GraphStore:
                 "to_id": to_node_id,
                 "props": edge_props,
                 "weight": weight,
-                "now": datetime.utcnow().isoformat(),
+                "now": datetime.now(timezone.utc).isoformat(),
             }
         elif to_node_type == "Entity":
             query = f"""
@@ -417,7 +439,7 @@ class GraphStore:
                 "to_id": int(to_node_id),
                 "props": edge_props,
                 "weight": weight,
-                "now": datetime.utcnow().isoformat(),
+                "now": datetime.now(timezone.utc).isoformat(),
             }
         else:
             query = f"""
@@ -435,7 +457,7 @@ class GraphStore:
                 "to_id": int(to_node_id),
                 "props": edge_props,
                 "weight": weight,
-                "now": datetime.utcnow().isoformat(),
+                "now": datetime.now(timezone.utc).isoformat(),
             }
         
         try:
@@ -465,8 +487,12 @@ class GraphStore:
         rel_types: Optional[List[str]] = None,
         hops: int = 1,
         limit: int = 50,
+        tenant_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Get N-hop neighbors of a memory node.
+
+        When ``tenant_id`` is given, Memory neighbours from other tenants are excluded
+        (Entity nodes are shared, so a 2-hop walk could otherwise cross tenants).
         
         Args:
             memory_id: Source memory ID
@@ -479,13 +505,14 @@ class GraphStore:
         """
         # Build relationship filter
         if rel_types:
-            rel_filter = ":" + "|".join(rel_types)
+            rel_filter = ":" + "|".join(_safe_identifier(t, "relationship type") for t in rel_types)
         else:
             rel_filter = ""
         
         if hops == 1:
             query = f"""
             MATCH (m:Memory {{memory_id: $memory_id}})-[r{rel_filter}]-(neighbor)
+            WHERE $tenant_id IS NULL OR NOT neighbor:Memory OR neighbor.tenant_id = $tenant_id
             RETURN 
                 CASE WHEN neighbor:Memory THEN neighbor.memory_id ELSE id(neighbor) END as neighbor_id,
                 labels(neighbor)[0] as neighbor_type,
@@ -502,6 +529,7 @@ class GraphStore:
             query = f"""
             MATCH path = (m:Memory {{memory_id: $memory_id}})-[r1{rel_filter}]-(n1)-[r2{rel_filter}]-(n2)
             WHERE n2 <> m
+              AND ($tenant_id IS NULL OR NOT n2:Memory OR n2.tenant_id = $tenant_id)
             WITH n2, 
                  CASE WHEN n2:Memory THEN n2.memory_id ELSE id(n2) END as neighbor_id,
                  labels(n2)[0] as neighbor_type,
@@ -520,6 +548,7 @@ class GraphStore:
             result = await self.execute_query(query, {
                 "memory_id": memory_id,
                 "limit": limit,
+                "tenant_id": tenant_id,
             })
             logger.debug(
                 "Retrieved neighbors",
@@ -602,6 +631,7 @@ class GraphStore:
         Returns:
             True if updated, False on error
         """
+        rel_type = _safe_identifier(rel_type, "relationship type")
         query = f"""
         MATCH (a:Memory {{memory_id: $from_id}})-[r:{rel_type}]-(b:Memory {{memory_id: $to_id}})
         SET r.weight = CASE WHEN r.weight + $delta > 1.0 THEN 1.0 ELSE r.weight + $delta END,
@@ -614,7 +644,7 @@ class GraphStore:
                 "from_id": from_memory_id,
                 "to_id": to_memory_id,
                 "delta": weight_delta,
-                "now": datetime.utcnow().isoformat(),
+                "now": datetime.now(timezone.utc).isoformat(),
             })
             if result:
                 logger.debug(
@@ -665,7 +695,7 @@ class GraphStore:
             result = await self.execute_query(query, {
                 "pairs": pairs,
                 "delta": weight_delta,
-                "now": datetime.utcnow().isoformat(),
+                "now": datetime.now(timezone.utc).isoformat(),
             })
             updated = result[0].get("updated", 0) if result else 0
             logger.debug(
@@ -784,6 +814,31 @@ class GraphStore:
             return False
 
 
+class NullGraphStore(GraphStore):
+    """Graph layer disabled (``GRAPH_BACKEND=none``).
+
+    Every query returns no rows, so HSG building and graph expansion degrade to
+    no-ops and retrieval runs vector-only. Useful offline, in tests and in demos.
+    """
+
+    def __init__(self) -> None:  # noqa: D107 - no driver on purpose
+        self.uri = "none"
+        self.use_sync_driver = False
+        self.driver = None
+        self.executor = None
+
+    async def close(self) -> None:
+        return None
+
+    async def execute_query(
+        self, query: str, parameters: Optional[Dict[str, Any]] = None
+    ) -> List[Dict[str, Any]]:
+        return []
+
+    async def health_check(self) -> tuple[bool, str | None]:
+        return (True, "graph backend disabled")
+
+
 # Global graph store instance (lazy initialization)
 _graph_store: Optional[GraphStore] = None
 
@@ -792,5 +847,21 @@ def get_graph_store() -> GraphStore:
     """Get or create the global GraphStore instance."""
     global _graph_store
     if _graph_store is None:
-        _graph_store = GraphStore()
+        _graph_store = NullGraphStore() if settings.graph_backend == "none" else GraphStore()
     return _graph_store
+
+
+def set_graph_store(store: Optional[GraphStore]) -> None:
+    """Replace the global graph store (tests)."""
+    global _graph_store
+    _graph_store = store
+
+
+async def close_graph_store() -> None:
+    """Close the global driver, if one was created."""
+    global _graph_store
+    if _graph_store is not None:
+        try:
+            await _graph_store.close()
+        finally:
+            _graph_store = None

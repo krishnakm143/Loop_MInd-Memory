@@ -10,11 +10,12 @@ Implements the full memory ingestion pipeline:
 7. Embedding job enqueueing
 """
 
+import json
 import uuid
 from typing import Dict, Any, List
-from datetime import datetime
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
@@ -27,6 +28,7 @@ from services.antiviral import scan_content
 from services.sector_classifier import classify_sector
 from services.extractor import extract_entities_and_triples
 from services.hsg_builder import build_hsg_node
+from core.queue.job_queue import JobQueue
 from api.config import settings
 import structlog
 
@@ -43,15 +45,44 @@ class MemoryCreateRequest(BaseModel):
     """
 
     content: str
-    tags: list[str] = []
-    metadata: Dict[str, Any] = {}
-    
+    tags: list[str] = Field(default_factory=list)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
     @field_validator('content')
     @classmethod
     def content_must_not_be_empty(cls, v: str) -> str:
-        """Validate that content is not empty or whitespace only."""
+        """Reject empty, oversized or binary-looking content."""
         if not v or not v.strip():
             raise ValueError('Content cannot be empty or whitespace only')
+        if len(v) > settings.max_memory_chars:
+            raise ValueError(f'Content exceeds {settings.max_memory_chars} characters')
+        if '\x00' in v:
+            raise ValueError('Content must not contain NUL bytes')
+        return v
+
+    @field_validator('tags')
+    @classmethod
+    def validate_tags(cls, v: list[str]) -> list[str]:
+        if len(v) > settings.max_tags:
+            raise ValueError(f'At most {settings.max_tags} tags are allowed')
+        for tag in v:
+            if not tag.strip():
+                raise ValueError('Tags must not be empty')
+            if len(tag) > settings.max_tag_chars:
+                raise ValueError(f'Tags must be at most {settings.max_tag_chars} characters')
+            if not tag.isprintable():
+                raise ValueError('Tags must be printable text')
+        return v
+
+    @field_validator('metadata')
+    @classmethod
+    def validate_metadata(cls, v: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            size = len(json.dumps(v, allow_nan=False))
+        except (TypeError, ValueError):
+            raise ValueError('Metadata must be JSON-serialisable')
+        if size > settings.max_metadata_bytes:
+            raise ValueError(f'Metadata exceeds {settings.max_metadata_bytes} bytes')
         return v
 
 
@@ -93,9 +124,9 @@ async def create_memory(
         # Extract user and tenant information
         # Assuming user dict has 'user_id' and 'tenant_id' keys
         # Adjust based on your JWT token structure
-        user_id = user.get("user_id", user.get("sub", "unknown"))
-        tenant_id = user.get("tenant_id", user.get("org_id", "default"))
-        
+        user_id = user["user_id"]
+        tenant_id = user["tenant_id"]
+
         # Step 1: Preprocess the text
         logger.info("Preprocessing memory content", user_id=user_id, content_length=len(request.content))
         
@@ -165,7 +196,7 @@ async def create_memory(
         # Build provenance
         provenance_entry = {
             "source": "api",
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "user_id": user_id,
             "preprocessing": {
                 "pii_redacted": preprocessed["pii_redacted"],
@@ -243,49 +274,35 @@ async def create_memory(
             pii_redacted=preprocessed["pii_redacted"]
         )
         
-        # Step 7: Enqueue embedding job to Redis queue
-        try:
-            from core.queue.job_queue import JobQueue
-            
-            queue = JobQueue()
-            if queue.health_check():
-                # Extract chunk texts from chunk dictionaries for the queue
-                # Chunks are stored as dicts with "text" field, but we need strings for embedding
-                chunk_texts = []
-                for chunk in preprocessed["chunks"]:
-                    if isinstance(chunk, dict):
-                        chunk_text = chunk.get("text", "")
-                        if chunk_text:
-                            chunk_texts.append(chunk_text)
-                    elif isinstance(chunk, str):
-                        chunk_texts.append(chunk)
-                
-                queue.enqueue_embedding_job(
-                    memory_id=str(memory.memory_id),
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    content=content_data,
-                    memory_type=sector_result["sector"],
-                    chunks=chunk_texts,  # Pass as list of strings
-                )
-                logger.info(
-                    "Embedding job enqueued",
-                    memory_id=str(memory.memory_id),
-                    sector=sector_result["sector"],
-                )
-            else:
-                logger.warning(
-                    "Redis queue not available, embedding job not enqueued",
-                    memory_id=str(memory.memory_id),
-                )
-        except Exception as e:
-            logger.error(
-                "Failed to enqueue embedding job",
+        # Quarantined memories are stored for review only: they are never embedded
+        # or linked into the graph, so they can't surface in retrieval / LLM context.
+        if memory.status == "quarantined":
+            return MemoryResponse(
                 memory_id=str(memory.memory_id),
-                error=str(e),
+                status=memory.status,
+                message="Memory quarantined by ANTIVIRAL; it will not be indexed",
             )
-            # Don't fail the request if queue is unavailable
-        
+
+        # Step 7: Enqueue embedding job to Redis queue (failure is non-fatal)
+        chunk_texts = [
+            chunk.get("text", "") if isinstance(chunk, dict) else str(chunk)
+            for chunk in preprocessed["chunks"]
+        ]
+        chunk_texts = [t for t in chunk_texts if t and t.strip()]
+        enqueued = await JobQueue().enqueue_embedding_job(
+            memory_id=str(memory.memory_id),
+            tenant_id=tenant_id,
+            user_id=user_id,
+            content=content_data,
+            memory_type=sector_result["sector"],
+            chunks=chunk_texts,
+        )
+        if not enqueued:
+            logger.warning(
+                "Embedding job not enqueued; memory stored but not yet searchable",
+                memory_id=str(memory.memory_id),
+            )
+
         # Step 8: Extract entities and triples for HSG
         extraction_result = None
         try:
@@ -363,19 +380,21 @@ async def create_memory(
         return MemoryResponse(
             memory_id=str(memory.memory_id),
             status=memory.status,
-            message="Memory ingested, preprocessed, and graph-indexed successfully",
+            message=(
+                "Memory ingested; embedding queued"
+                if enqueued
+                else "Memory stored, but the embedding job could not be queued (Redis unavailable)"
+            ),
         )
         
-    except Exception as e:
-        logger.error(
-            "Failed to ingest memory",
-            error=str(e),
-            user_id=user_id if 'user_id' in locals() else "unknown"
-        )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to ingest memory", user_id=user.get("user_id"))
         await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to ingest memory: {str(e)}",
+            detail="Failed to ingest memory",
         )
 
 
@@ -396,9 +415,8 @@ async def get_memory(
         Memory record with versions and provenance
     """
     try:
-        user_id = user.get("user_id", user.get("sub", "unknown"))
-        tenant_id = user.get("tenant_id", user.get("org_id", "default"))
-        
+        tenant_id = user["tenant_id"]
+
         # Parse UUID
         try:
             memory_uuid = uuid.UUID(memory_id)
@@ -443,9 +461,9 @@ async def get_memory(
         
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error("Failed to retrieve memory", error=str(e), memory_id=memory_id)
+    except Exception:
+        logger.exception("Failed to retrieve memory", memory_id=memory_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to retrieve memory: {str(e)}",
+            detail="Failed to retrieve memory",
         )

@@ -9,7 +9,7 @@ Implements spreading activation through the memory graph:
 
 import math
 from typing import List, Dict, Any, Optional, Set, Tuple
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 import structlog
 
@@ -42,7 +42,7 @@ class CoactivationUpdate:
     old_weight: float
     new_weight: float
     relationship: str
-    timestamp: datetime = field(default_factory=datetime.utcnow)
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class CoactivationEngine:
@@ -230,7 +230,7 @@ class CoactivationEngine:
                 rel_type=rel_type,
                 weight=new_weight,
                 properties={
-                    "last_coactivation": datetime.utcnow().isoformat(),
+                    "last_coactivation": datetime.now(timezone.utc).isoformat(),
                 }
             )
             return True

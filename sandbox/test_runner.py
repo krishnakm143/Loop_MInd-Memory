@@ -10,7 +10,7 @@ Runs comprehensive tests across all memory system components:
 
 import asyncio
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Callable, Optional
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,7 +69,7 @@ class SandboxTestRunner:
         print("LoopMind Memory System - Automated Test Runner")
         print("=" * 60)
         
-        start = datetime.utcnow()
+        start = datetime.now(timezone.utc)
         
         # Run all suites
         await self.run_preprocessor_tests()
@@ -78,7 +78,7 @@ class SandboxTestRunner:
         await self.run_dynamics_tests()
         await self.run_integration_tests()
         
-        duration = (datetime.utcnow() - start).total_seconds()
+        duration = (datetime.now(timezone.utc) - start).total_seconds()
         
         # Summary
         return self._generate_summary(duration)
@@ -260,7 +260,7 @@ class SandboxTestRunner:
         coact = get_coactivation_engine()
         gnn = get_gnn_reranker()
         
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         
         # Test 1: Decay calculation
         await self._run_test(
@@ -404,7 +404,7 @@ class SandboxTestRunner:
         check: Optional[Callable] = None,
     ):
         """Run a synchronous test."""
-        start = datetime.utcnow()
+        start = datetime.now(timezone.utc)
         try:
             result = func()
             passed = False
@@ -416,7 +416,7 @@ class SandboxTestRunner:
             else:
                 passed = result is not None
             
-            duration = (datetime.utcnow() - start).total_seconds() * 1000
+            duration = (datetime.now(timezone.utc) - start).total_seconds() * 1000
             
             status = "PASS" if passed else "FAIL"
             print(f"   [{status}] {name} ({duration:.1f}ms)")
@@ -429,7 +429,7 @@ class SandboxTestRunner:
             ))
             
         except Exception as e:
-            duration = (datetime.utcnow() - start).total_seconds() * 1000
+            duration = (datetime.now(timezone.utc) - start).total_seconds() * 1000
             print(f"   [FAIL] {name} - {str(e)[:50]}")
             self.current_suite.results.append(TestResult(
                 name=name,
@@ -446,7 +446,7 @@ class SandboxTestRunner:
         check: Optional[Callable] = None,
     ):
         """Run an async test."""
-        start = datetime.utcnow()
+        start = datetime.now(timezone.utc)
         try:
             result = await func()
             passed = False
@@ -458,7 +458,7 @@ class SandboxTestRunner:
             else:
                 passed = result is not None
             
-            duration = (datetime.utcnow() - start).total_seconds() * 1000
+            duration = (datetime.now(timezone.utc) - start).total_seconds() * 1000
             
             status = "PASS" if passed else "FAIL"
             print(f"   [{status}] {name} ({duration:.1f}ms)")
@@ -471,7 +471,7 @@ class SandboxTestRunner:
             ))
             
         except Exception as e:
-            duration = (datetime.utcnow() - start).total_seconds() * 1000
+            duration = (datetime.now(timezone.utc) - start).total_seconds() * 1000
             print(f"   [FAIL] {name} - {str(e)[:50]}")
             self.current_suite.results.append(TestResult(
                 name=name,

@@ -10,7 +10,7 @@ This module implements a comprehensive policy engine that:
 
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
 from enum import Enum
 from dataclasses import dataclass, field
@@ -364,7 +364,7 @@ class PolicyEngine:
             "target": target,
             "risk_score": risk_score,
             "status": status.value,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         })
         
         logger.info(
@@ -576,7 +576,7 @@ class NeuralGuard:
                 "target": target,
                 "parameters": parameters,
                 "user_id": user_id,
-                "created_at": datetime.utcnow().isoformat(),
+                "created_at": datetime.now(timezone.utc).isoformat(),
             }
             
         return eval_result.to_dict()
@@ -612,7 +612,7 @@ class NeuralGuard:
             "action_id": action_id,
             "status": ApprovalStatus.APPROVED.value,
             "approved_by": approver_id,
-            "approved_at": datetime.utcnow().isoformat(),
+            "approved_at": datetime.now(timezone.utc).isoformat(),
             "reason": reason,
             "original_action": pending,
         }
@@ -648,7 +648,7 @@ class NeuralGuard:
             "action_id": action_id,
             "status": ApprovalStatus.DENIED.value,
             "denied_by": denier_id,
-            "denied_at": datetime.utcnow().isoformat(),
+            "denied_at": datetime.now(timezone.utc).isoformat(),
             "reason": reason,
         }
     

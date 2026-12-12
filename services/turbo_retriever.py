@@ -140,7 +140,7 @@ class TurboRetriever:
     def _hamming_distance(self, h1: str, h2: str) -> int:
         """Calculate Hamming distance between two SimHashes."""
         dist = 0
-        for c1, c2 in zip(h1, h2):
+        for c1, c2 in zip(h1, h2, strict=False):
             xor = int(c1, 16) ^ int(c2, 16)
             dist += bin(xor).count('1')
         return dist

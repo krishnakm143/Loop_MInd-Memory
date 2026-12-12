@@ -13,7 +13,7 @@ import uuid
 import hmac
 import hashlib
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from pydantic import BaseModel, Field, HttpUrl
@@ -125,7 +125,7 @@ async def deliver_webhook(
     # Prepare payload
     delivery_payload = {
         "event": event,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "webhook_id": webhook_id,
         "data": payload,
     }
@@ -158,7 +158,7 @@ async def deliver_webhook(
         
         # Update webhook stats
         _webhooks[webhook_id]["delivery_count"] = _webhooks[webhook_id].get("delivery_count", 0) + 1
-        _webhooks[webhook_id]["last_triggered"] = datetime.utcnow().isoformat()
+        _webhooks[webhook_id]["last_triggered"] = datetime.now(timezone.utc).isoformat()
         
         if not success:
             _webhooks[webhook_id]["failure_count"] = _webhooks[webhook_id].get("failure_count", 0) + 1
@@ -173,7 +173,7 @@ async def deliver_webhook(
             "payload": payload,
             "status_code": response.status_code,
             "response_body": response.text[:500] if response.text else None,
-            "delivered_at": datetime.utcnow().isoformat(),
+            "delivered_at": datetime.now(timezone.utc).isoformat(),
             "success": success,
             "duration_ms": duration_ms,
         })
@@ -208,7 +208,7 @@ async def deliver_webhook(
             "event": event,
             "payload": payload,
             "status_code": None,
-            "delivered_at": datetime.utcnow().isoformat(),
+            "delivered_at": datetime.now(timezone.utc).isoformat(),
             "success": False,
             "error": str(e)[:200],
         })
@@ -260,7 +260,7 @@ async def create_webhook(
         "active": request.active,
         "description": request.description,
         "headers": request.headers,
-        "created_at": datetime.utcnow().isoformat(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "delivery_count": 0,
         "failure_count": 0,
     }
@@ -280,7 +280,7 @@ async def create_webhook(
         events=request.events,
         active=request.active,
         description=request.description,
-        created_at=datetime.utcnow(),
+        created_at=datetime.now(timezone.utc),
     )
 
 
@@ -408,7 +408,7 @@ async def test_webhook(
     # Send test event
     test_payload = {
         "event": "test",
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "webhook_id": webhook_id,
         "data": {
             "message": "This is a test webhook delivery",

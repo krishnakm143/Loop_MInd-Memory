@@ -1,114 +1,130 @@
-"""LangCache semantic caching wrapper."""
+"""Optional Redis LangCache wrapper for caching query responses.
 
-from typing import Optional, Dict, Any
-from langcache import LangCache
-from api.config import settings
+Safety notes (the previous version had both problems):
+- Entries are looked up with the EXACT strategy on a hash of the full request,
+  and scoped with ``tenant_id``/``user_id`` attributes. A purely *semantic* match
+  on "tenant:query" text could return another tenant's results.
+- Values are stored as JSON and decoded on read (``str(dict)`` was not parseable,
+  so the cache never actually hit).
+
+Requires the ``langcache`` extra and ``ENABLE_LANGCACHE=true`` with an API key and
+cache id. The LangCache instance must have ``tenant_id`` and ``user_id``
+configured as attributes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
 import structlog
+
+from api.config import settings
 
 logger = structlog.get_logger()
 
+CACHE_TTL_MS = 5 * 60 * 1000
+
+
+def request_fingerprint(tenant_id: str, user_id: str, request: dict[str, Any]) -> str:
+    """Stable hash of everything that influences a query's results."""
+    canonical = json.dumps(
+        {"tenant_id": tenant_id, "user_id": user_id, "request": request},
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
 
 class LangCacheStore:
-    """Wrapper for LangCache semantic caching operations."""
+    """Thin async wrapper around the LangCache SDK."""
 
-    def __init__(self):
-        """Initialize LangCache client."""
-        self.lang_cache: Optional[LangCache] = None
+    def __init__(self) -> None:
+        self.lang_cache: Any = None
         self._connected = False
 
-    def connect(self):
-        """Connect to LangCache."""
+    def connect(self) -> bool:
         if not settings.enable_langcache:
-            logger.debug("LangCache is disabled")
             return False
-
-        if not settings.langcache_api_key:
-            logger.warning("LangCache API key not set, semantic caching disabled")
+        api_key = settings.langcache_api_key.get_secret_value() if settings.langcache_api_key else ""
+        if not api_key or not settings.langcache_cache_id:
+            logger.warning("LangCache enabled but LANGCACHE_API_KEY/LANGCACHE_CACHE_ID missing")
             return False
-
+        try:
+            from langcache import LangCache  # optional dependency
+        except ImportError:
+            logger.warning("LangCache enabled but the 'langcache' package is not installed")
+            return False
         try:
             self.lang_cache = LangCache(
                 server_url=settings.langcache_server_url,
                 cache_id=settings.langcache_cache_id,
-                api_key=settings.langcache_api_key,
+                api_key=api_key,
+                timeout_ms=2_000,
             )
             self._connected = True
-            logger.info("LangCache connected successfully")
             return True
         except Exception as e:
-            logger.error("Failed to connect to LangCache", error=str(e))
-            self._connected = False
+            logger.error("Failed to initialise LangCache", error=str(e))
             return False
 
-    def disconnect(self):
-        """Disconnect from LangCache."""
-        if self.lang_cache:
-            try:
-                # LangCache context manager handles cleanup
-                self.lang_cache = None
-                self._connected = False
-                logger.info("LangCache disconnected")
-            except Exception as e:
-                logger.error("Error disconnecting from LangCache", error=str(e))
-
-    def search(self, prompt: str) -> Optional[Dict[str, Any]]:
-        """Search for cached response using semantic similarity.
-
-        Args:
-            prompt: Query prompt to search for
-
-        Returns:
-            Cached response if found, None otherwise
-        """
-        if not self._connected or not self.lang_cache:
-            return None
-
-        try:
-            response = self.lang_cache.search(prompt=prompt)
-            if response:
-                logger.debug("LangCache hit", prompt_preview=prompt[:50])
-                return response
-            return None
-        except Exception as e:
-            logger.error("LangCache search failed", error=str(e))
-            return None
-
-    def set(self, prompt: str, response: Dict[str, Any]) -> bool:
-        """Cache a query response.
-
-        Args:
-            prompt: Query prompt
-            response: Response to cache (should be serializable)
-
-        Returns:
-            True if cached successfully
-        """
-        if not self._connected or not self.lang_cache:
-            return False
-
-        try:
-            # Convert response dict to string for LangCache
-            response_str = str(response) if not isinstance(response, str) else response
-            result = self.lang_cache.set(prompt=prompt, response=response_str)
-            if result:
-                logger.debug("LangCache set successful", prompt_preview=prompt[:50])
-                return True
-            return False
-        except Exception as e:
-            logger.error("LangCache set failed", error=str(e))
-            return False
+    def disconnect(self) -> None:
+        self.lang_cache = None
+        self._connected = False
 
     def health_check(self) -> bool:
-        """Check if LangCache is healthy."""
         return self._connected and self.lang_cache is not None
 
+    async def get(self, fingerprint: str, tenant_id: str, user_id: str) -> dict[str, Any] | None:
+        if not self.health_check():
+            return None
+        try:
+            from langcache.models import SearchStrategy
 
-# Global LangCache instance
-_langcache_store: Optional[LangCacheStore] = None
+            response = await self.lang_cache.search_async(
+                prompt=fingerprint,
+                search_strategies=[SearchStrategy.EXACT],
+                attributes={"tenant_id": tenant_id, "user_id": user_id},
+                max_results=1,
+            )
+        except Exception as e:
+            logger.warning("LangCache search failed", error=str(e))
+            return None
+        for entry in getattr(response, "data", None) or []:
+            attrs = entry.attributes or {}
+            if entry.prompt != fingerprint or attrs.get("tenant_id") != tenant_id:
+                continue  # defence in depth: never serve another tenant's entry
+            try:
+                value = json.loads(entry.response)
+            except (TypeError, ValueError):
+                return None
+            return value if isinstance(value, dict) else None
+        return None
+
+    async def set(
+        self, fingerprint: str, tenant_id: str, user_id: str, value: dict[str, Any]
+    ) -> bool:
+        if not self.health_check():
+            return False
+        try:
+            await self.lang_cache.set_async(
+                prompt=fingerprint,
+                response=json.dumps(value, default=str),
+                attributes={"tenant_id": tenant_id, "user_id": user_id},
+                ttl_millis=CACHE_TTL_MS,
+            )
+            return True
+        except Exception as e:
+            logger.warning("LangCache set failed", error=str(e))
+            return False
+
+
+_langcache_store: LangCacheStore | None = None
 
 
 def get_langcache_store() -> LangCacheStore:
-    """Get or create LangCache store instance."""
     global _langcache_store
     if _langcache_store is None:
         _langcache_store = LangCacheStore()

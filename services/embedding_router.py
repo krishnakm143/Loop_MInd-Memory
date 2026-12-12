@@ -1,225 +1,116 @@
-"""Embedding router service with OpenAI text-embedding-3-small support.
+"""Embedding router.
 
-Includes performance caching to avoid redundant API calls.
+Providers:
+- ``local``  (default): deterministic feature-hashing embeddings from
+  ``services.fast_embeddings``. No network, no key; lexical rather than truly
+  semantic, but stable and good enough for offline tests and demos.
+- ``openai``: OpenAI ``/v1/embeddings`` (``text-embedding-3-small`` by default).
+  Requires ``OPENAI_API_KEY``; failures raise instead of silently returning
+  zero vectors (which used to poison the vector index).
+
+Results are cached in Redis via the performance cache (namespaced per model).
 """
 
-from typing import List, Optional, Dict
+from __future__ import annotations
+
 import httpx
+import structlog
+
 from api.config import settings
 from core.storage.perf_cache import get_perf_cache
-import structlog
+from services.fast_embeddings import get_fast_generator
 
 logger = structlog.get_logger()
 
+# OpenAI's embedding endpoint accepts at most 8192 tokens per input; ~4 chars/token.
+MAX_INPUT_CHARS = 30_000
 
-async def get_embedding(text: str) -> List[float]:
-    """Get embedding for text using OpenAI text-embedding-3-small.
 
-    Args:
-        text: Text to embed
+class EmbeddingError(RuntimeError):
+    """Raised when the configured embedding provider cannot produce vectors."""
 
-    Returns:
-        Embedding vector (1536 dimensions for text-embedding-3-small)
-    """
-    if settings.embedding_model == "openai":
-        if not settings.openai_api_key:
-            logger.warning("OpenAI API key not set, falling back to placeholder")
-            return [0.0] * settings.embedding_dimension
 
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+def _local_embed(texts: list[str]) -> list[list[float]]:
+    # One shared feature space for all sectors so queries match memories of any sector.
+    generator = get_fast_generator(settings.embedding_dimension)
+    return [generator.generate(t, sector="semantic").astype(float).tolist() for t in texts]
+
+
+async def _openai_embed(texts: list[str]) -> list[list[float]]:
+    if settings.openai_api_key is None or not settings.openai_api_key.get_secret_value():
+        raise EmbeddingError("EMBEDDING_MODEL=openai but OPENAI_API_KEY is not set")
+    batch_size = min(settings.embedding_batch_size, 2048)
+    vectors: list[list[float]] = []
+    async with httpx.AsyncClient(
+        base_url=settings.openai_base_url, timeout=settings.embedding_timeout_seconds
+    ) as client:
+        for start in range(0, len(texts), batch_size):
+            batch = [t[:MAX_INPUT_CHARS] for t in texts[start : start + batch_size]]
+            payload: dict = {"model": settings.openai_embedding_model, "input": batch}
+            if settings.openai_embedding_model.startswith("text-embedding-3"):
+                payload["dimensions"] = settings.embedding_dimension
+            try:
                 response = await client.post(
-                    "https://api.openai.com/v1/embeddings",
+                    "/embeddings",
                     headers={
-                        "Authorization": f"Bearer {settings.openai_api_key}",
-                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {settings.openai_api_key.get_secret_value()}"
                     },
-                    json={
-                        "model": settings.openai_embedding_model,
-                        "input": text,
-                    },
+                    json=payload,
                 )
                 response.raise_for_status()
-                data = response.json()
-                return data["data"][0]["embedding"]
-        except Exception as e:
-            logger.error("Failed to get OpenAI embedding", error=str(e))
-            raise
-
-    elif settings.embedding_model == "azure":
-        # TODO: Implement Azure OpenAI embeddings
-        logger.warning("Azure embeddings not yet implemented")
-        return [0.0] * settings.embedding_dimension
-
-    elif settings.embedding_model == "gemini":
-        # TODO: Implement Gemini embeddings
-        logger.warning("Gemini embeddings not yet implemented")
-        return [0.0] * settings.embedding_dimension
-
-    else:  # local
-        # TODO: Implement local ONNX embeddings (E5/BGE)
-        logger.warning("Local embeddings not yet implemented")
-        return [0.0] * settings.embedding_dimension
+                data = response.json()["data"]
+            except (httpx.HTTPError, KeyError, ValueError) as e:
+                raise EmbeddingError(f"OpenAI embedding request failed: {e}") from e
+            data.sort(key=lambda item: item["index"])
+            vectors.extend(item["embedding"] for item in data)
+    if len(vectors) != len(texts):
+        raise EmbeddingError("OpenAI returned a different number of embeddings than inputs")
+    return vectors
 
 
-async def get_embeddings_batch(texts: List[str], use_cache: bool = True) -> List[List[float]]:
-    """Get embeddings for a batch of texts using OpenAI.
-    
-    Uses performance cache to avoid redundant API calls.
-
-    Args:
-        texts: List of texts to embed
-        use_cache: Whether to use embedding cache (default: True)
-
-    Returns:
-        List of embedding vectors
-    """
+async def _embed_uncached(texts: list[str]) -> list[list[float]]:
+    if settings.embedding_model == "local":
+        return _local_embed(texts)
     if settings.embedding_model == "openai":
-        if not settings.openai_api_key:
-            logger.warning("OpenAI API key not set, falling back to placeholder")
-            return [[0.0] * settings.embedding_dimension] * len(texts)
+        return await _openai_embed(texts)
+    raise EmbeddingError(f"Embedding provider {settings.embedding_model!r} is not implemented")
 
-        # Check cache for existing embeddings
-        cache = get_perf_cache()
-        cached_embeddings: Dict[int, List[float]] = {}
-        
-        if use_cache:
-            cached_embeddings = await cache.get_embeddings_batch(texts)
-            
-            if len(cached_embeddings) == len(texts):
-                # All embeddings cached - return immediately
-                logger.debug("All embeddings from cache", count=len(texts))
-                return [cached_embeddings[i] for i in range(len(texts))]
 
-        # Filter out empty strings - OpenAI API doesn't accept them
-        # Also skip texts that are already cached
-        valid_texts = []
-        valid_indices = []
-        
-        for i, text in enumerate(texts):
-            if i in cached_embeddings:
-                continue  # Already cached
-            if text and text.strip():
-                valid_texts.append(text.strip())
-                valid_indices.append(i)
-        
-        if not valid_texts:
-            logger.debug("All valid texts from cache or empty")
-            # Return cached + placeholders for empty
-            return [
-                cached_embeddings.get(i, [0.0] * settings.embedding_dimension)
-                for i in range(len(texts))
-            ]
-        
-        # Track which indices had valid text (for mapping back to original positions)
-        valid_indices = [i for i, text in enumerate(texts) if text and text.strip()]
-        
-        # OpenAI supports up to 2048 inputs per request
-        batch_size = min(settings.embedding_batch_size, 2048)
-        all_embeddings = []
+async def get_embedding(text: str) -> list[float]:
+    """Embed a single text."""
+    return (await get_embeddings_batch([text]))[0]
 
-        for i in range(0, len(valid_texts), batch_size):
-            batch = valid_texts[i : i + batch_size]
-            try:
-                async with httpx.AsyncClient(timeout=60.0) as client:
-                    response = await client.post(
-                        "https://api.openai.com/v1/embeddings",
-                        headers={
-                            "Authorization": f"Bearer {settings.openai_api_key}",
-                            "Content-Type": "application/json",
-                        },
-                        json={
-                            "model": settings.openai_embedding_model,
-                            "input": batch,
-                        },
-                    )
-                    response.raise_for_status()
-                    data = response.json()
-                    
-                    # Validate response structure
-                    if not data or "data" not in data:
-                        logger.error(
-                            "Invalid OpenAI API response structure",
-                            response_keys=list(data.keys()) if isinstance(data, dict) else "not a dict"
-                        )
-                        raise ValueError("Invalid API response: missing 'data' field")
-                    
-                    batch_embeddings = [item["embedding"] for item in data["data"]]
-                    all_embeddings.extend(batch_embeddings)
-                    
-            except httpx.HTTPStatusError as e:
-                # Log detailed error information
-                error_detail = str(e)
-                if e.response is not None:
-                    try:
-                        error_body = e.response.json()
-                        error_detail = f"{error_detail}. Response: {error_body}"
-                    except:
-                        error_detail = f"{error_detail}. Response text: {e.response.text[:200]}"
-                
-                logger.error(
-                    "Failed to get OpenAI embeddings batch - HTTP error",
-                    error=error_detail,
-                    status_code=e.response.status_code if e.response else None,
-                    batch_start=i,
-                    batch_size=len(batch),
-                )
-                # Fallback to placeholder embeddings for failed batch
-                all_embeddings.extend(
-                    [[0.0] * settings.embedding_dimension] * len(batch)
-                )
-            except Exception as e:
-                logger.error(
-                    "Failed to get OpenAI embeddings batch - unexpected error",
-                    error=str(e),
-                    error_type=type(e).__name__,
-                    batch_start=i,
-                    batch_size=len(batch),
-                )
-                # Fallback to placeholder embeddings for failed batch
-                all_embeddings.extend(
-                    [[0.0] * settings.embedding_dimension] * len(batch)
-                )
 
-        # Map embeddings back to original positions
-        result_embeddings = []
-        new_embeddings_map: Dict[int, List[float]] = {}  # For caching
-        
-        valid_idx = 0
-        for orig_idx, text in enumerate(texts):
-            if orig_idx in cached_embeddings:
-                # Use cached embedding
-                result_embeddings.append(cached_embeddings[orig_idx])
-            elif text and text.strip():
-                if valid_idx < len(all_embeddings):
-                    embedding = all_embeddings[valid_idx]
-                    result_embeddings.append(embedding)
-                    new_embeddings_map[orig_idx] = embedding
-                    valid_idx += 1
-                else:
-                    # Fallback if mapping fails
-                    result_embeddings.append([0.0] * settings.embedding_dimension)
-            else:
-                # Empty string gets placeholder embedding
-                result_embeddings.append([0.0] * settings.embedding_dimension)
-        
-        # Cache new embeddings for future use
-        if use_cache and new_embeddings_map:
-            texts_to_cache = [texts[i] for i in new_embeddings_map.keys()]
-            embeddings_to_cache = [new_embeddings_map[i] for i in new_embeddings_map.keys()]
-            await cache.set_embeddings_batch(texts_to_cache, embeddings_to_cache)
-            logger.debug(
-                "Cached new embeddings",
-                cached_count=len(new_embeddings_map),
-                from_cache=len(cached_embeddings),
+async def get_embeddings_batch(texts: list[str], use_cache: bool = True) -> list[list[float]]:
+    """Embed a batch of texts, preserving order.
+
+    Empty / whitespace-only inputs are embedded as the empty string by the local
+    provider and rejected for remote providers (they reject empty input anyway).
+    """
+    if not texts:
+        return []
+    cleaned = [(t or "").strip() for t in texts]
+    if settings.embedding_model != "local" and not all(cleaned):
+        raise EmbeddingError("Cannot embed empty text")
+
+    cache = get_perf_cache()
+    cached: dict[int, list[float]] = {}
+    if use_cache and settings.embedding_model != "local":
+        # Local embeddings cost microseconds; a Redis round-trip would be slower.
+        cached = await cache.get_embeddings_batch(cleaned)
+
+    missing = [i for i in range(len(cleaned)) if i not in cached]
+    fresh: dict[int, list[float]] = {}
+    if missing:
+        vectors = await _embed_uncached([cleaned[i] for i in missing])
+        fresh = dict(zip(missing, vectors, strict=True))
+        if use_cache and settings.embedding_model != "local":
+            await cache.set_embeddings_batch([cleaned[i] for i in missing], vectors)
+
+    result = [cached.get(i) or fresh[i] for i in range(len(cleaned))]
+    for vec in result:
+        if len(vec) != settings.embedding_dimension:
+            raise EmbeddingError(
+                f"Embedding has dimension {len(vec)}, expected {settings.embedding_dimension}"
             )
-
-        return result_embeddings
-
-    else:
-        # For other providers, call get_embedding in a loop (can be optimized later)
-        embeddings = []
-        for text in texts:
-            embedding = await get_embedding(text)
-            embeddings.append(embedding)
-        return embeddings
+    return result

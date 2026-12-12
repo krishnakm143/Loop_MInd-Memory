@@ -8,7 +8,7 @@ Implements the MERGE/LINK/CREATE/FLAG decision logic:
 
 import math
 from typing import Dict, Any, List, Optional, Tuple
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 import structlog
 
@@ -75,12 +75,12 @@ class SmartUpdater:
             Recency score (0.0-1.0)
         """
         if reference_time is None:
-            reference_time = datetime.utcnow()
+            reference_time = datetime.now(timezone.utc)
         
-        # Handle timezone-naive vs aware datetimes
-        if hasattr(created_at, 'tzinfo') and created_at.tzinfo is not None:
-            # Make reference_time aware if created_at is aware
-            from datetime import timezone
+        # Normalise both sides to aware UTC (naive values are treated as UTC)
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        if reference_time.tzinfo is None:
             reference_time = reference_time.replace(tzinfo=timezone.utc)
         
         days_since = (reference_time - created_at).days
@@ -221,7 +221,7 @@ class SmartUpdater:
         best_score = 0.0
         best_match = None
         
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         entity_count = len(new_entities) if new_entities else 0
         
         for candidate in candidates:
@@ -235,9 +235,11 @@ class SmartUpdater:
                 try:
                     if isinstance(created_at_str, str):
                         created_at = datetime.fromisoformat(created_at_str.replace("Z", "+00:00"))
+                        if created_at.tzinfo is None:
+                            created_at = created_at.replace(tzinfo=timezone.utc)
                     else:
                         created_at = created_at_str
-                    days_since = (now - created_at.replace(tzinfo=None)).days
+                    days_since = (now - created_at).days
                 except Exception:
                     days_since = 30  # Default assumption
             else:
@@ -403,7 +405,7 @@ async def merge_memories(
             "original": existing_content,
             "merged": new_content,
         },
-        "merged_at": datetime.utcnow().isoformat(),
+        "merged_at": datetime.now(timezone.utc).isoformat(),
     }
     
     logger.info(

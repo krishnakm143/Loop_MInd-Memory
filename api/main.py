@@ -43,19 +43,19 @@ async def lifespan(app: FastAPI):
     # Startup
     logger.info("Starting LoopMind_Memory HSG v4 API")
     
-    try:
-        await init_db()
-        logger.info("Database initialized")
-    except Exception as e:
-        logger.error("Failed to initialize database", error=str(e))
+    if settings.auto_create_tables:
+        try:
+            await init_db()
+            logger.info("Database initialized")
+        except Exception as e:
+            logger.error("Failed to initialize database", error=str(e))
 
-    # Warm up all database connections
     pool_manager = get_pool_manager()
-    warmup_results = await warmup_connections()
-    logger.info("Connection pools warmed up", results=warmup_results)
-    
-    # Start background health checks
-    await pool_manager.start_health_checks(interval_seconds=30)
+    if settings.warmup_connections:
+        # Probe every backing service once and keep probing in the background.
+        warmup_results = await warmup_connections()
+        logger.info("Connection pools warmed up", results=warmup_results)
+        await pool_manager.start_health_checks(interval_seconds=30)
 
     yield
 
@@ -85,7 +85,9 @@ app.add_middleware(
 
 # Include routers
 app.include_router(health.router)
-app.include_router(auth.router)
+if settings.enable_dev_auth:
+    # Token minting for any user/tenant: development only (refused in production).
+    app.include_router(auth.router)
 app.include_router(memories.router)
 app.include_router(query.router)
 app.include_router(actions.router)

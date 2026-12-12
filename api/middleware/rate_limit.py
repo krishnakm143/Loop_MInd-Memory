@@ -8,7 +8,7 @@ Implements per-tenant request quotas and rate limiting:
 """
 
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Optional, Tuple
 from dataclasses import dataclass
 from fastapi import HTTPException, Request, status, Depends
@@ -206,7 +206,7 @@ class InMemoryRateLimiter:
             return RateLimitResult(
                 allowed=False,
                 remaining=0,
-                reset_at=datetime.utcnow(),
+                reset_at=datetime.now(timezone.utc),
                 limit=effective_rpm,
                 retry_after=retry_after,
             )
@@ -214,7 +214,7 @@ class InMemoryRateLimiter:
         return RateLimitResult(
             allowed=True,
             remaining=remaining,
-            reset_at=datetime.utcnow(),
+            reset_at=datetime.now(timezone.utc),
             limit=effective_rpm,
         )
         
@@ -285,7 +285,7 @@ class RedisRateLimiter:
                 return RateLimitResult(
                     allowed=False,
                     remaining=0,
-                    reset_at=datetime.utcnow(),
+                    reset_at=datetime.now(timezone.utc),
                     limit=limit,
                     retry_after=60 - (now % 60),
                 )
@@ -293,7 +293,7 @@ class RedisRateLimiter:
             return RateLimitResult(
                 allowed=True,
                 remaining=remaining,
-                reset_at=datetime.utcnow(),
+                reset_at=datetime.now(timezone.utc),
                 limit=limit,
             )
             
@@ -303,7 +303,7 @@ class RedisRateLimiter:
             return RateLimitResult(
                 allowed=True,
                 remaining=-1,
-                reset_at=datetime.utcnow(),
+                reset_at=datetime.now(timezone.utc),
                 limit=0,
             )
 

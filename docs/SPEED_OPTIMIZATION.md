@@ -1,5 +1,11 @@
 # LoopMind Speed Optimization
 
+> **Note (2026):** this is a design note. The latency figures and competitor
+> comparisons below were written as targets and have not been re-measured on the
+> current code; treat them as unverified. The "synthetic embeddings" are the
+> local hashing model (`EMBEDDING_MODEL=local`): fast and offline, but not a
+> semantic model, so retrieval quality is lower than with a real embedding model.
+
 ## 🚀 Performance Breakthrough
 
 We've implemented **ultra-fast memory retrieval** that beats all competitors by using synthetic embeddings instead of API calls.

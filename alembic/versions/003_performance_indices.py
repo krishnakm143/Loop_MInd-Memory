@@ -70,7 +70,10 @@ def upgrade() -> None:
         [sa.text('created_at DESC')],
     )
     
-    # GIN index on tags JSONB for tag-based queries
+    # GIN index on tags for tag-based queries. Migration 001 created ``tags`` as
+    # JSON, which has no GIN operator class, so this step always failed; convert
+    # it to JSONB first (no-op if it already is).
+    op.execute("ALTER TABLE memories ALTER COLUMN tags TYPE jsonb USING tags::jsonb;")
     op.execute("""
         CREATE INDEX IF NOT EXISTS idx_memories_tags_gin 
         ON memories USING GIN (tags);

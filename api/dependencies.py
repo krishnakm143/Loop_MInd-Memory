@@ -1,23 +1,31 @@
 """FastAPI dependencies for authentication and database sessions."""
 
-from typing import AsyncGenerator, Optional
-from fastapi import Depends, HTTPException, status, Request
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy.ext.asyncio import AsyncSession
-from jose import JWTError, jwt
+from __future__ import annotations
+
+import base64
+import binascii
+from collections.abc import AsyncGenerator
+from pathlib import Path
+
+import jwt
+import structlog
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
-import os
-import structlog
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.db.session import get_async_session
 from api.config import settings
+from core.db.session import get_async_session
 
 logger = structlog.get_logger()
 
-# HTTP Bearer token scheme
-# auto_error=False allows us to provide custom error messages
 security = HTTPBearer(auto_error=False)
+
+# Claims must be short, printable identifiers: they end up in DB columns (255 chars),
+# Qdrant payload filters and log lines.
+_MAX_CLAIM_LEN = 128
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
@@ -26,96 +34,81 @@ async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
+def _unauthorized(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _valid_claim(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= _MAX_CLAIM_LEN
+        and value.isprintable()
+        and value.strip() == value
+    )
+
+
 async def get_current_user(
-    request: Request,
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
 ) -> dict:
-    """Verify JWT token and return current user (stub implementation).
+    """Validate the bearer JWT and return ``{"user_id", "tenant_id"}``.
 
-    Args:
-        request: FastAPI request object (for manual header parsing fallback)
-        credentials: HTTP Bearer token credentials
-
-    Returns:
-        User information dictionary
-
-    Raises:
-        HTTPException: If token is invalid or expired
+    Requires ``sub``, ``tenant_id`` and ``exp`` claims. Errors never echo token
+    contents or library internals back to the caller.
     """
-    token = None
-    
-    # Try to get token from HTTPBearer first
-    if credentials is not None:
-        token = credentials.credentials.strip()
-    else:
-        # Fallback: manually parse Authorization header
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:].strip()  # Remove "Bearer " prefix
-    
-    if token is None or not token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing authorization header. Please provide: Authorization: Bearer <token>",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    
+    if credentials is None or not credentials.credentials.strip():
+        raise _unauthorized("Missing bearer token")
+
+    token = credentials.credentials.strip()
     try:
         payload = jwt.decode(
-            token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm]
+            token,
+            settings.jwt_secret,
+            algorithms=[settings.jwt_algorithm],
+            options={"require": ["exp", "sub"]},
         )
-        user_id: str = payload.get("sub")
-        tenant_id: str = payload.get("tenant_id")
-        if user_id is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid authentication credentials: missing 'sub' claim",
-            )
-        logger.debug("JWT token validated", user_id=user_id, tenant_id=tenant_id)
-        return {"user_id": user_id, "tenant_id": tenant_id}
-    except JWTError as e:
-        # Provide more specific error messages
-        logger.warning("JWT validation failed", error=str(e), token_preview=token[:20] + "..." if len(token) > 20 else token)
-        error_detail = f"Invalid authentication credentials: {str(e)}"
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=error_detail,
-        )
+    except jwt.ExpiredSignatureError:
+        raise _unauthorized("Token expired")
+    except jwt.InvalidTokenError as e:
+        logger.info("JWT validation failed", reason=type(e).__name__)
+        raise _unauthorized("Invalid token")
+
+    user_id = payload.get("sub")
+    tenant_id = payload.get("tenant_id")
+    if not _valid_claim(user_id) or not _valid_claim(tenant_id):
+        raise _unauthorized("Invalid token claims")
+    return {"user_id": user_id, "tenant_id": tenant_id}
+
+
+def _load_public_key(path: str) -> ed25519.Ed25519PublicKey | None:
+    key_path = Path(path)
+    if not key_path.is_file():
+        return None
+    public_key = serialization.load_pem_public_key(key_path.read_bytes())
+    return public_key if isinstance(public_key, ed25519.Ed25519PublicKey) else None
 
 
 async def verify_agent_signature(
-    signature: str, message: bytes, public_key_path: Optional[str] = None
+    signature: str, message: bytes, public_key_path: str | None = None
 ) -> bool:
-    """Verify Ed25519 signature from agent (stub implementation).
+    """Verify a base64 Ed25519 signature over ``message``.
 
-    Args:
-        signature: Base64-encoded signature
-        message: Message bytes that were signed
-        public_key_path: Optional path to public key (defaults to settings)
-
-    Returns:
-        True if signature is valid, False otherwise
+    Fails closed: a missing or wrong key file means the signature is rejected
+    (previously a missing key accepted every signature).
     """
     try:
-        key_path = public_key_path or settings.ed25519_public_key_path
-        if not os.path.exists(key_path):
-            # In development, allow unsigned requests
-            return True
-
-        with open(key_path, "rb") as f:
-            public_key_data = f.read()
-
-        public_key = serialization.load_pem_public_key(public_key_data)
-
-        if not isinstance(public_key, ed25519.Ed25519PublicKey):
-            return False
-
-        # Decode signature from base64
-        import base64
-
-        signature_bytes = base64.b64decode(signature)
-        public_key.verify(signature_bytes, message)
-        return True
-    except Exception:
+        public_key = _load_public_key(public_key_path or settings.ed25519_public_key_path)
+    except (OSError, ValueError) as e:
+        logger.warning("Could not load agent public key", error=str(e))
         return False
-
+    if public_key is None:
+        logger.warning("Agent public key not configured; rejecting signed request")
+        return False
+    try:
+        public_key.verify(base64.b64decode(signature, validate=True), message)
+        return True
+    except (InvalidSignature, binascii.Error, ValueError):
+        return False

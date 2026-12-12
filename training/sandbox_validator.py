@@ -10,7 +10,7 @@ Tests AI/adapter outputs for safety before deployment:
 import uuid
 import json
 import hashlib
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Callable, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
@@ -233,7 +233,7 @@ class GoldenTestSuite:
         """Save test suite to JSON file."""
         data = {
             "test_cases": [t.to_dict() for t in self.test_cases],
-            "saved_at": datetime.utcnow().isoformat(),
+            "saved_at": datetime.now(timezone.utc).isoformat(),
         }
         
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -386,7 +386,7 @@ class HallucinationDetector:
         # Check for impossible dates
         import re
         date_patterns = re.findall(r'\b(19|20)\d{2}\b', output)
-        current_year = datetime.utcnow().year
+        current_year = datetime.now(timezone.utc).year
         for year in date_patterns:
             if int(year) > current_year:
                 issues.append(f"Future date referenced: {year}")
@@ -641,7 +641,7 @@ class SandboxValidator:
                 
         report = ValidationReport(
             report_id=str(uuid.uuid4()),
-            run_at=datetime.utcnow(),
+            run_at=datetime.now(timezone.utc),
             total_tests=len(results),
             passed=passed,
             failed=failed,
